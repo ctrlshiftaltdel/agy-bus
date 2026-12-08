@@ -195,6 +195,46 @@ def _read_log_tail(log_path: str, tail_lines: int) -> str:
         return f"(failed to read log file: {exc})"
 
 
+def _read_log_activity(log_path: str | None) -> tuple[float | None, str | None]:
+    """Return (seconds_since_last_log_write, last_non_empty_line_preview) for a running task."""
+    if not log_path:
+        return None, None
+    path = Path(log_path)
+    try:
+        st = path.stat()
+        age_s = round(max(0.0, time.time() - st.st_mtime), 1)
+        with path.open("rb") as fh:
+            size = st.st_size
+            fh.seek(max(0, size - 4096))
+            chunk = fh.read().decode("utf-8", errors="replace")
+        last_line: str | None = None
+        for raw_line in reversed(chunk.splitlines()):
+            cleaned = raw_line.strip()
+            if cleaned:
+                last_line = cleaned[:120]
+                break
+        return age_s, last_line
+    except OSError:
+        return None, None
+
+
+def _is_corrupted_session_error(summary: str | None) -> bool:
+    """Return True when failure summary indicates a corrupted/unresumable agy session."""
+    if not summary:
+        return False
+    low = summary.lower()
+    return any(
+        marker in low
+        for marker in (
+            "tool call id",
+            "not found in map",
+            "conversation not found",
+            "invalid conversation",
+            "corrupted session",
+        )
+    )
+
+
 def _parse_iso_utc(raw: str | None) -> datetime | None:
     if not raw:
         return None
@@ -357,24 +397,25 @@ def enqueue_task(
 )
 async def run_host_command(
     command: Annotated[str, Field(description="Single shell command line to execute directly on the host via /bin/bash -lc (e.g. '.venv/bin/pytest -q' or 'git push').")],
-    cwd: Annotated[str, Field(description="Absolute path to the target working directory (shares same-cwd mutex with agy tasks).")],
+    cwd: Annotated[str, Field(description="Absolute path to the target working directory (shares same-cwd mutex with agy tasks unless read_only=True).")],
     timeout_seconds: Annotated[int, Field(description="Per-command timeout in seconds (default 120).")] = 120,
-    wait_seconds: Annotated[int, Field(description="Async wait up to N seconds (0..15, default 12) to return finished output in one call.")] = 12,
+    wait_seconds: Annotated[int, Field(description="Async wait up to N seconds (0..30, default 12) to return finished output in one call.")] = 12,
+    read_only: Annotated[bool, Field(description="Set True for read-only inspection/diagnostic commands (e.g. git status, ps, ls, cat) to bypass same-cwd serialization behind a running agy task.")] = False,
 ) -> dict[str, Any]:
     """Run a deterministic shell command directly on the host Worker WITHOUT invoking the agy LLM (0 agy tokens, 1-5s).
     Prefer this over `enqueue_task` for running tests (.venv/pytest/unittest), builds, linters, git commit/push, or gh CLI.
-    Inherits host PATH, ~/.gitconfig, SSH/Keychain, and shares per-cwd serialization and live logs with agy tasks.
+    Inherits host PATH, ~/.gitconfig, SSH/Keychain, and shares per-cwd serialization and live logs with agy tasks (set `read_only=True` for non-mutating diagnostics to avoid waiting behind an active agy run in the same cwd).
     """
     result = db.enqueue_task(
         prompt=command,
         cwd=cwd,
-        mode="accept-edits",
+        mode="plan" if read_only else "accept-edits",
         use_sandbox=False,
         timeout_seconds=timeout_seconds if timeout_seconds > 0 else 120,
         kind="shell",
     )
-    logger.info("Enqueued host command %s (cwd=%s)", result["task_id"], result["cwd"])
-    safe_wait = max(0, min(int(wait_seconds), 15))
+    logger.info("Enqueued host command %s (cwd=%s read_only=%s)", result["task_id"], result["cwd"], read_only)
+    safe_wait = max(0, min(int(wait_seconds), 30))
     if safe_wait > 0:
         return await get_task_status(result["task_id"], wait_seconds=safe_wait)
     return {
@@ -394,13 +435,13 @@ async def get_task_status(
     task_id: Annotated[str, Field(description="Task ID returned by enqueue_task.")],
     include_log_tail: Annotated[bool, Field(description="Include the last tail_lines of the live or finished task log (keep False unless checking progress or debugging).")] = False,
     tail_lines: Annotated[int, Field(description="Number of log lines to return when include_log_tail=True (max 500).")] = 40,
-    wait_seconds: Annotated[int, Field(description="Async non-blocking wait up to N seconds (0..15) for the task to reach a terminal state.")] = 0,
+    wait_seconds: Annotated[int, Field(description="Async non-blocking wait up to N seconds (0..30) for the task to reach a terminal state.")] = 0,
 ) -> dict[str, Any]:
-    """Query task status, elapsed time, exit code, concise summary (<=4000 chars), git_diff_stat, token_usage, denied_actions, and conversation_id.
-    Poll with wait_seconds=12 (async non-blocking, max 15s); keep include_log_tail=False unless inspecting live progress or debugging failures.
+    """Query task status, elapsed time, live activity, exit code, concise summary (<=4000 chars), git_diff_stat, token_usage, denied_actions, and conversation_id.
+    Poll with wait_seconds=20..30 for long tasks (async non-blocking, max 30s); keep include_log_tail=False unless inspecting full live progress or debugging failures.
     """
     call_start = time.monotonic()
-    safe_wait = max(0, min(int(wait_seconds), 15))
+    safe_wait = max(0, min(int(wait_seconds), 30))
     deadline = call_start + safe_wait
     task = db.get_task(task_id)
     while task is not None and task["status"] in ("pending", "running") and time.monotonic() < deadline:
@@ -457,14 +498,26 @@ async def get_task_status(
         else:
             response["hint"] = "Task is queued (waiting for worker slot or same-cwd mutex). Call get_task_status with wait_seconds=12."
     elif task["status"] == "running":
+        last_log_age_s, last_activity = _read_log_activity(task.get("log_path"))
+        _add_optional_fields(
+            response,
+            {
+                "last_log_age_seconds": last_log_age_s,
+                "last_activity": last_activity,
+            },
+        )
         if task.get("cancel_requested"):
             response["hint"] = "Cancellation requested; Worker is terminating the running process."
         else:
-            response["hint"] = "Task is still running. Call get_task_status with wait_seconds=12, or set include_log_tail=True to inspect live output."
+            response["hint"] = "Task is still running. Call get_task_status with wait_seconds=25, or set include_log_tail=True to inspect live output."
     elif task["status"] == "done" and task.get("conversation_id"):
         response["hint"] = f'Reuse conversation_id="{task["conversation_id"]}" for follow-ups in this repo.'
     elif task["status"] == "failed":
-        if task.get("conversation_id"):
+        if task.get("conversation_id") and _is_corrupted_session_error(task.get("summary")):
+            response["hint"] = (
+                "Session appears corrupted; retry WITHOUT conversation_id to start a fresh session (inspect details with include_log_tail=True)."
+            )
+        elif task.get("conversation_id"):
             response["hint"] = (
                 f'Inspect failure with include_log_tail=True; reuse conversation_id="{task["conversation_id"]}" if retrying.'
             )

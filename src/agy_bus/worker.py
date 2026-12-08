@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import json
 import logging
+from logging.handlers import RotatingFileHandler
 import os
 import platform
 import shutil
@@ -29,12 +30,54 @@ from typing import IO, Any
 
 from agy_bus import db
 
+WORKER_LOG_MAX_BYTES = 5 * 1024 * 1024
+WORKER_LOG_BACKUP_COUNT = 3
+
 logging.basicConfig(
     level=logging.INFO,
     stream=sys.stderr,
     format="%(asctime)s [agy-bus-worker] %(levelname)s: %(message)s",
 )
 logger = logging.getLogger("agy_bus.worker")
+
+
+def _configure_worker_logging(bus_dir: Path | None = None, *, attach_file: bool = True) -> None:
+    """Configure rotating file logging for the background worker."""
+    fmt = logging.Formatter("%(asctime)s [agy-bus-worker] %(levelname)s: %(message)s")
+    root = logging.getLogger()
+    root.setLevel(logging.INFO)
+
+    for h in list(root.handlers):
+        if getattr(h, "_agy_worker_handler", False):
+            root.removeHandler(h)
+            try:
+                h.close()
+            except OSError:
+                pass
+
+    if not attach_file:
+        return
+
+    try:
+        logs_dir = db.get_logs_dir(bus_dir)
+        logs_dir.mkdir(parents=True, exist_ok=True)
+        fh = RotatingFileHandler(
+            logs_dir / "worker.log",
+            maxBytes=WORKER_LOG_MAX_BYTES,
+            backupCount=WORKER_LOG_BACKUP_COUNT,
+            encoding="utf-8",
+        )
+        fh.setLevel(logging.INFO)
+        fh.setFormatter(fmt)
+        setattr(fh, "_agy_worker_handler", True)
+        root.addHandler(fh)
+        # Keep launchd stderr clean for fatal errors while tty runs still show INFO.
+        if not sys.stderr.isatty():
+            for h in root.handlers:
+                if isinstance(h, logging.StreamHandler) and not isinstance(h, logging.FileHandler):
+                    h.setLevel(logging.ERROR)
+    except OSError:
+        pass
 
 
 def _default_agy_bin() -> str:
@@ -58,6 +101,9 @@ DEFAULT_POLL_INTERVAL = 0.2
 DEFAULT_MAX_WORKERS = 3
 DEFAULT_MAX_SHELL_WORKERS = 5
 DEFAULT_TASK_TIMEOUT = 1800
+DEFAULT_IDLE_TIMEOUT = 600
+DEFAULT_STARTUP_RETRY_MAX = 2
+DEFAULT_STARTUP_RETRY_DELAY = 3.0
 DEFAULT_CAPABILITIES_INTERVAL = 600.0
 DEFAULT_HEARTBEAT_INTERVAL = 20.0
 DEFAULT_PRUNE_INTERVAL = 86400.0
@@ -83,6 +129,9 @@ class WorkerConfig:
     max_workers: int = DEFAULT_MAX_WORKERS
     max_shell_workers: int = DEFAULT_MAX_SHELL_WORKERS
     task_timeout: int = DEFAULT_TASK_TIMEOUT
+    idle_timeout: int = DEFAULT_IDLE_TIMEOUT
+    startup_retry_max: int = DEFAULT_STARTUP_RETRY_MAX
+    startup_retry_delay: float = DEFAULT_STARTUP_RETRY_DELAY
     notify: bool = True
     allow_skip_permissions: bool = True
     allow_host_commands: bool = True
@@ -104,6 +153,12 @@ class WorkerConfig:
                 int(os.environ.get("AGY_MAX_SHELL_WORKERS", str(DEFAULT_MAX_SHELL_WORKERS))),
             ),
             task_timeout=max(1, int(os.environ.get("AGY_TASK_TIMEOUT", str(DEFAULT_TASK_TIMEOUT)))),
+            idle_timeout=max(0, int(os.environ.get("AGY_IDLE_TIMEOUT", str(DEFAULT_IDLE_TIMEOUT)))),
+            startup_retry_max=max(0, int(os.environ.get("AGY_STARTUP_RETRY_MAX", str(DEFAULT_STARTUP_RETRY_MAX)))),
+            startup_retry_delay=max(
+                0.0,
+                float(os.environ.get("AGY_STARTUP_RETRY_DELAY", str(DEFAULT_STARTUP_RETRY_DELAY))),
+            ),
             notify=_env_bool("AGY_NOTIFY", default=True),
             allow_skip_permissions=_env_bool("AGY_ALLOW_SKIP_PERMISSIONS", default=True),
             allow_host_commands=_env_bool("AGY_ALLOW_HOST_COMMANDS", default=True),
@@ -127,7 +182,7 @@ def truncate_summary(text: str, max_chars: int = MAX_SUMMARY_CHARS) -> str:
 
 
 def truncate_tail_summary(text: str, max_chars: int = MAX_SUMMARY_CHARS) -> str:
-    """Keep the trailing output of shell commands (test results/tracebacks) within max_chars."""
+    """Keep the trailing output (final conclusions, test results, tracebacks) within max_chars."""
     cleaned = text.strip()
     if len(cleaned) <= max_chars:
         return cleaned
@@ -224,6 +279,28 @@ def is_quota_exhausted_error(stdout: str, stderr: str) -> bool:
     )
 
 
+def is_transient_startup_error(stdout: str, stderr: str) -> bool:
+    """Return True when agy failed on a transient network/proxy hiccup before running any turn."""
+    if is_quota_exhausted_error(stdout, stderr):
+        return False
+    combined = f"{parse_agy_error(stdout, stderr) or ''}\n{stderr}\n{stdout}".lower()
+    if "invalid_argument" in combined:
+        return False
+    return any(
+        token in combined
+        for token in (
+            "eligibility check failed",
+            "unexpected eof",
+            ": eof",
+            "connection reset by peer",
+            "tls handshake timeout",
+            "i/o timeout",
+            "temporary failure in name resolution",
+            "dial tcp",
+        )
+    )
+
+
 def parse_agy_output(stdout: str, stderr: str, *, prefer_error: bool = False) -> tuple[str | None, str]:
     """Parse agy stdout/stderr supporting single JSON, NDJSON, and plain-text fallback.
 
@@ -284,7 +361,9 @@ def parse_agy_output(stdout: str, stderr: str, *, prefer_error: bool = False) ->
         else:
             summary_text = "(no output)"
 
-    return conv_id, truncate_summary(summary_text, MAX_SUMMARY_CHARS)
+    if prefer_error:
+        return conv_id, truncate_summary(summary_text, MAX_SUMMARY_CHARS)
+    return conv_id, truncate_tail_summary(summary_text, MAX_SUMMARY_CHARS)
 
 
 USAGE_KEYS = ("input_tokens", "output_tokens", "cache_read_tokens", "total_tokens")
@@ -679,6 +758,14 @@ def _terminate_process_tree(proc: subprocess.Popen[str], grace_seconds: float = 
         logger.debug("Process termination error for pid=%s: %s", proc.pid, exc)
 
 
+def _cleanup_process_group(pgid: int) -> None:
+    """Best-effort cleanup of any lingering child processes in a finished task's session."""
+    try:
+        os.killpg(pgid, signal.SIGTERM)
+    except (ProcessLookupError, PermissionError, OSError):
+        pass
+
+
 def send_notification(title: str, message: str) -> None:
     """Send a macOS desktop notification via osascript; never raises."""
     if sys.platform != "darwin":
@@ -807,6 +894,7 @@ class AgyBusWorker:
 
         kind = task.get("kind") or "agy"
         is_shell = kind == "shell"
+        is_readonly_shell = is_shell and task.get("mode") == "plan"
         exec_start_mono = time.monotonic()
         queue_ms = _compute_queue_wait_ms(task.get("created_at"), task.get("started_at"))
         start_git_head = _get_git_head(cwd) if (not is_shell and task.get("mode") != "plan") else None
@@ -873,66 +961,123 @@ class AgyBusWorker:
                 note = "Task cancelled by user before process launch."
                 summary = truncate_summary(note)
             else:
-                proc = subprocess.Popen(
-                    cmd,
-                    cwd=cwd,
-                    stdout=subprocess.PIPE,
-                    stderr=subprocess.PIPE,
-                    text=True,
-                    encoding="utf-8",
-                    errors="replace",
-                    bufsize=1,
-                    start_new_session=True,
-                )
-                db.set_task_pid(task_id, proc.pid, bus_dir=self.config.bus_dir)
-
-                def _pump(pipe: IO[str] | None, target: list[str], prefix: str) -> None:
-                    if pipe is None:
-                        return
-                    try:
-                        for line in pipe:
-                            target.append(line)
-                            if prefix:
-                                _append_log(f"{prefix}{line}")
-                            else:
-                                _append_log(line if is_shell else format_stream_line(line))
-                    finally:
-                        try:
-                            pipe.close()
-                        except OSError:
-                            pass
-
-                t_out = threading.Thread(target=_pump, args=(proc.stdout, stdout_chunks, ""), daemon=True)
-                t_err = threading.Thread(target=_pump, args=(proc.stderr, stderr_chunks, "[stderr] "), daemon=True)
-                t_out.start()
-                t_err.start()
-
-                start_mono = time.monotonic()
+                max_attempts = 1 if is_shell else 1 + max(0, self.config.startup_retry_max)
+                effective_idle_timeout = self.config.idle_timeout
                 cancelled_by_user = False
                 timed_out = False
+                idle_timed_out = False
+                proc_rc: int | None = None
+                stdout = ""
+                stderr = ""
 
-                while proc.poll() is None:
-                    if db.is_cancel_requested(task_id, bus_dir=self.config.bus_dir):
-                        cancelled_by_user = True
-                        _terminate_process_tree(proc)
-                        break
-                    if time.monotonic() - start_mono >= effective_timeout:
-                        timed_out = True
-                        _terminate_process_tree(proc)
-                        break
-                    time.sleep(0.2)
+                for attempt in range(max_attempts):
+                    stdout_chunks = []
+                    stderr_chunks = []
+                    cancelled_by_user = False
+                    timed_out = False
+                    idle_timed_out = False
+                    last_output_mono = time.monotonic()
 
-                try:
-                    proc.wait(timeout=5)
-                except subprocess.TimeoutExpired:
-                    _terminate_process_tree(proc, grace_seconds=0.5)
-                    proc.wait(timeout=2)
+                    proc = subprocess.Popen(
+                        cmd,
+                        cwd=cwd,
+                        stdout=subprocess.PIPE,
+                        stderr=subprocess.PIPE,
+                        text=True,
+                        encoding="utf-8",
+                        errors="replace",
+                        bufsize=1,
+                        start_new_session=True,
+                    )
+                    db.set_task_pid(task_id, proc.pid, bus_dir=self.config.bus_dir)
 
-                t_out.join(timeout=5)
-                t_err.join(timeout=5)
+                    def _pump(pipe: IO[str] | None, target: list[str], prefix: str) -> None:
+                        nonlocal last_output_mono
+                        if pipe is None:
+                            return
+                        try:
+                            for line in pipe:
+                                last_output_mono = time.monotonic()
+                                target.append(line)
+                                if prefix:
+                                    _append_log(f"{prefix}{line}")
+                                else:
+                                    _append_log(line if is_shell else format_stream_line(line))
+                        finally:
+                            try:
+                                pipe.close()
+                            except OSError:
+                                pass
 
-                stdout = "".join(stdout_chunks)
-                stderr = "".join(stderr_chunks)
+                    t_out = threading.Thread(target=_pump, args=(proc.stdout, stdout_chunks, ""), daemon=True)
+                    t_err = threading.Thread(target=_pump, args=(proc.stderr, stderr_chunks, "[stderr] "), daemon=True)
+                    t_out.start()
+                    t_err.start()
+
+                    start_mono = time.monotonic()
+                    while proc.poll() is None:
+                        if db.is_cancel_requested(task_id, bus_dir=self.config.bus_dir):
+                            cancelled_by_user = True
+                            _terminate_process_tree(proc)
+                            break
+                        now_mono = time.monotonic()
+                        if now_mono - start_mono >= effective_timeout:
+                            timed_out = True
+                            _terminate_process_tree(proc)
+                            break
+                        if effective_idle_timeout > 0 and (now_mono - last_output_mono) >= effective_idle_timeout:
+                            idle_timed_out = True
+                            _terminate_process_tree(proc)
+                            break
+                        time.sleep(0.2)
+
+                    try:
+                        proc.wait(timeout=5)
+                    except subprocess.TimeoutExpired:
+                        _terminate_process_tree(proc, grace_seconds=0.5)
+                        proc.wait(timeout=2)
+                    finally:
+                        _cleanup_process_group(proc.pid)
+
+                    t_out.join(timeout=5)
+                    t_err.join(timeout=5)
+
+                    proc_rc = proc.returncode
+                    stdout = "".join(stdout_chunks)
+                    stderr = "".join(stderr_chunks)
+
+                    if (
+                        not is_shell
+                        and not cancelled_by_user
+                        and not timed_out
+                        and not idle_timed_out
+                        and proc_rc != 0
+                        and attempt + 1 < max_attempts
+                    ):
+                        attempt_usage, _ = parse_run_stats(stdout)
+                        zero_tokens = attempt_usage is None or attempt_usage.get("total_tokens", 0) == 0
+                        if zero_tokens and is_transient_startup_error(stdout, stderr):
+                            logger.warning(
+                                "Transient startup failure on %s (attempt %d/%d, 0 tokens); retrying in %.1fs",
+                                task_id,
+                                attempt + 1,
+                                max_attempts,
+                                self.config.startup_retry_delay,
+                            )
+                            _append_log(
+                                f"\n[retry] transient startup error (0 tokens); retrying attempt {attempt + 2}/{max_attempts} in {self.config.startup_retry_delay:.1f}s...\n"
+                            )
+                            sleep_deadline = time.monotonic() + self.config.startup_retry_delay
+                            while time.monotonic() < sleep_deadline:
+                                if db.is_cancel_requested(task_id, bus_dir=self.config.bus_dir):
+                                    cancelled_by_user = True
+                                    break
+                                if self._shutdown.wait(timeout=min(0.2, max(0.0, sleep_deadline - time.monotonic()))):
+                                    break
+                            if not cancelled_by_user and not self._shutdown.is_set():
+                                continue
+                    break
+
                 if is_shell:
                     combined = stdout.strip()
                     if stderr.strip():
@@ -940,7 +1085,7 @@ class AgyBusWorker:
                     shell_output = combined or "(no output)"
                     if cancelled_by_user:
                         status = "cancelled"
-                        exit_code = proc.returncode if proc.returncode is not None else -15
+                        exit_code = proc_rc if proc_rc is not None else -15
                         note = "Command cancelled by user while running."
                         summary = truncate_tail_summary(f"{note}\n{shell_output}")
                     elif timed_out:
@@ -948,8 +1093,13 @@ class AgyBusWorker:
                         exit_code = 124
                         note = f"Command timed out after {effective_timeout}s."
                         summary = truncate_tail_summary(f"{note}\n{shell_output}")
+                    elif idle_timed_out:
+                        status = "failed"
+                        exit_code = 124
+                        note = f"Command stalled with no output for {effective_idle_timeout}s."
+                        summary = truncate_tail_summary(f"{note}\n{shell_output}")
                     else:
-                        exit_code = proc.returncode
+                        exit_code = proc_rc
                         if exit_code == 0:
                             status = "done"
                             summary = truncate_tail_summary(shell_output)
@@ -961,7 +1111,7 @@ class AgyBusWorker:
 
                     if cancelled_by_user:
                         status = "cancelled"
-                        exit_code = proc.returncode if proc.returncode is not None else -15
+                        exit_code = proc_rc if proc_rc is not None else -15
                         note = "Task cancelled by user while running."
                         conv_id, partial = parse_agy_output(stdout, stderr)
                         summary = truncate_summary(f"{note}\n{partial}" if partial and partial != "(no output)" else note)
@@ -971,8 +1121,14 @@ class AgyBusWorker:
                         note = f"Task timed out after {effective_timeout}s."
                         conv_id, partial = parse_agy_output(stdout, stderr)
                         summary = truncate_summary(f"{note}\n{partial}" if partial and partial != "(no output)" else note)
+                    elif idle_timed_out:
+                        status = "failed"
+                        exit_code = 124
+                        note = f"Task stalled with no output for {effective_idle_timeout}s."
+                        conv_id, partial = parse_agy_output(stdout, stderr)
+                        summary = truncate_summary(f"{note}\n{partial}" if partial and partial != "(no output)" else note)
                     else:
-                        exit_code = proc.returncode
+                        exit_code = proc_rc
                         if exit_code == 0:
                             conv_id, parsed_summary = parse_agy_output(stdout, stderr)
                             status = "done"
@@ -1052,7 +1208,8 @@ class AgyBusWorker:
             diff_stat_flag = 1 if git_diff_stat else 0
 
             with self._lock:
-                self._busy_cwds.discard(canonical_cwd)
+                if not is_readonly_shell:
+                    self._busy_cwds.discard(canonical_cwd)
                 active_agy = len(self._active_agy_futures)
                 active_shell = len(self._active_shell_futures)
 
@@ -1105,8 +1262,10 @@ class AgyBusWorker:
 
             canonical_cwd = db.canonicalize_cwd(task["cwd"])
             is_shell = (task.get("kind") or "agy") == "shell"
-            with self._lock:
-                self._busy_cwds.add(canonical_cwd)
+            is_readonly_shell = is_shell and task.get("mode") == "plan"
+            if not is_readonly_shell:
+                with self._lock:
+                    self._busy_cwds.add(canonical_cwd)
 
             fut = executor.submit(self.execute_task, task)
             target_pool = self._active_shell_futures if is_shell else self._active_agy_futures
@@ -1170,6 +1329,7 @@ class AgyBusWorker:
 def main() -> None:
     """CLI entry point for the background worker."""
     worker = AgyBusWorker()
+    _configure_worker_logging(worker.config.bus_dir, attach_file=True)
 
     def _handle_signal(signum: int, _frame: Any) -> None:
         try:

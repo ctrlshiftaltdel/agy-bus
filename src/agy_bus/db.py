@@ -432,8 +432,13 @@ def claim_next_task(
             conn.execute("BEGIN IMMEDIATE;")
 
             # Also guard against any running task already recorded in SQLite
+            # (read-only shell diagnostics with mode='plan' do not hold a cwd lock).
             running_rows = conn.execute(
-                "SELECT DISTINCT cwd FROM tasks WHERE status = 'running';"
+                """
+                SELECT DISTINCT cwd FROM tasks
+                WHERE status = 'running'
+                  AND NOT (COALESCE(kind, 'agy') = 'shell' AND mode = 'plan');
+                """
             ).fetchall()
             for r in running_rows:
                 busy_set.add(canonicalize_cwd(r["cwd"]))
@@ -451,7 +456,8 @@ def claim_next_task(
                 row_kind = row["kind"] or "agy"
                 if allowed_set is not None and row_kind not in allowed_set:
                     continue
-                if canonicalize_cwd(row["cwd"]) not in busy_set:
+                is_readonly_shell = row_kind == "shell" and row["mode"] == "plan"
+                if is_readonly_shell or canonicalize_cwd(row["cwd"]) not in busy_set:
                     selected = row
                     break
 

@@ -138,6 +138,7 @@ def _cmd_logs(task_id: str | None, lines: int) -> int:
     else:
         logs_dir = db.get_logs_dir(bus_dir)
         candidates = [
+            logs_dir / "worker.log",
             logs_dir / "worker.launchd.stderr.log",
             logs_dir / "mcp_server.log",
         ]

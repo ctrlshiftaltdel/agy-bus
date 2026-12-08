@@ -1423,6 +1423,284 @@ def test_summary_limit_committed_git_diff_stat_and_observability(
         mcp_server._configure_logging(attach_file=False)
 
 
+def test_parse_agy_output_tail_truncation_preserves_conclusion() -> None:
+    intro = "正在等待全量单元测试运行完成...\n" * 300
+    conclusion = "### Final Verdict\nAPPROVE — all 970 assertions passed."
+    ndjson = json.dumps({"event": "result", "conversation_id": "conv-tail-1", "text": intro + conclusion})
+
+    conv_id, summary = parse_agy_output(ndjson, "", prefer_error=False)
+    assert conv_id == "conv-tail-1"
+    assert len(summary) <= 4000
+    assert summary.startswith("...[truncated; showing tail;")
+    assert "APPROVE — all 970 assertions passed." in summary
+    assert not summary.startswith("正在等待")
+
+    long_err = "agent executor error: fatal root cause; " + ("detail " * 1000)
+    err_ndjson = json.dumps({"event": "result", "status": "ERROR", "error": long_err})
+    _, err_summary = parse_agy_output(err_ndjson, "", prefer_error=True)
+    assert len(err_summary) <= 4000
+    assert err_summary.startswith("agent executor error: fatal root cause;")
+    assert err_summary.endswith("...[truncated; see log_path for full output]")
+
+
+def test_readonly_shell_bypasses_same_cwd_mutex_without_unlocking(tmp_path: Path) -> None:
+    bus_dir = tmp_path / ".agy_bus"
+    db.init_db(bus_dir)
+    repo = tmp_path / "repo"
+    repo.mkdir()
+
+    # 1. Running read-only shell does not block claiming an agy task in the same cwd
+    ro_only = db.enqueue_task(
+        prompt="echo ro-check", cwd=str(repo), mode="plan", kind="shell", bus_dir=bus_dir
+    )
+    claimed_ro = db.claim_next_task(bus_dir=bus_dir, allowed_kinds=("shell",))
+    assert claimed_ro is not None and claimed_ro["id"] == ro_only["task_id"]
+
+    agy_after_ro = db.enqueue_task(prompt="work", cwd=str(repo), mode="accept-edits", kind="agy", bus_dir=bus_dir)
+    claimed_agy = db.claim_next_task(bus_dir=bus_dir, allowed_kinds=("agy",))
+    assert claimed_agy is not None and claimed_agy["id"] == agy_after_ro["task_id"]
+
+    # Clean up state for end-to-end Worker concurrency test
+    db.complete_task(ro_only["task_id"], status="done", exit_code=0, summary="ok", bus_dir=bus_dir)
+    db.complete_task(agy_after_ro["task_id"], status="done", exit_code=0, summary="ok", bus_dir=bus_dir)
+
+    # 2. End-to-end Worker: read_only shell runs concurrently with slow agy in same cwd,
+    #    and finishing it must NOT unlock cwd for a queued mutating shell.
+    fake_agy = tmp_path / "fake_slow_agy.py"
+    fake_agy.write_text(
+        "#!/usr/bin/env python3\n"
+        "import json, time\n"
+        "time.sleep(0.8)\n"
+        "print(json.dumps({'event': 'result', 'conversation_id': 'c-ro', 'text': 'agy-done'}), flush=True)\n",
+        encoding="utf-8",
+    )
+    fake_agy.chmod(0o755)
+
+    t_agy = db.enqueue_task(prompt="slow agy", cwd=str(repo), mode="accept-edits", kind="agy", bus_dir=bus_dir)
+
+    cfg = WorkerConfig(
+        bus_dir=bus_dir,
+        agy_bin=str(fake_agy),
+        poll_interval=0.05,
+        max_workers=2,
+        max_shell_workers=3,
+        notify=False,
+    )
+    worker = AgyBusWorker(cfg)
+    thread = threading.Thread(target=worker.run_forever, daemon=True)
+    thread.start()
+    try:
+        # Wait until agy is actively running
+        deadline = time.monotonic() + 5.0
+        while time.monotonic() < deadline:
+            cur = db.get_task(t_agy["task_id"], bus_dir=bus_dir)
+            if cur and cur["status"] == "running":
+                break
+            time.sleep(0.02)
+        assert db.get_task(t_agy["task_id"], bus_dir=bus_dir)["status"] == "running"
+
+        # Enqueue a mutating shell AND a read-only shell in the exact same cwd
+        t_write_shell = db.enqueue_task(
+            prompt="echo write-shell", cwd=str(repo), mode="accept-edits", kind="shell", bus_dir=bus_dir
+        )
+        t_ro_shell = db.enqueue_task(
+            prompt="echo ro-diag", cwd=str(repo), mode="plan", kind="shell", bus_dir=bus_dir
+        )
+
+        # Wait for all three to complete
+        deadline = time.monotonic() + 10.0
+        while time.monotonic() < deadline:
+            s1 = db.get_task(t_agy["task_id"], bus_dir=bus_dir)
+            s2 = db.get_task(t_write_shell["task_id"], bus_dir=bus_dir)
+            s3 = db.get_task(t_ro_shell["task_id"], bus_dir=bus_dir)
+            if all(s and s["status"] == "done" for s in (s1, s2, s3)):
+                break
+            time.sleep(0.05)
+
+        s_agy = db.get_task(t_agy["task_id"], bus_dir=bus_dir)
+        s_write = db.get_task(t_write_shell["task_id"], bus_dir=bus_dir)
+        s_ro = db.get_task(t_ro_shell["task_id"], bus_dir=bus_dir)
+        assert s_agy["status"] == "done"
+        assert s_write["status"] == "done"
+        assert s_ro["status"] == "done"
+
+        # Read-only shell finished BEFORE slow agy finished
+        assert s_ro["updated_at"] < s_agy["updated_at"]
+        # Mutating shell started AFTER slow agy finished (lock was NOT prematurely released)
+        assert s_write["started_at"] >= s_agy["updated_at"]
+    finally:
+        worker.stop()
+        thread.join(timeout=5)
+
+
+def test_transient_startup_retry_zero_tokens(tmp_path: Path) -> None:
+    bus_dir = tmp_path / ".agy_bus"
+    db.init_db(bus_dir)
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    counter_file = tmp_path / "attempts.txt"
+
+    fake_agy = tmp_path / "fake_flaky_agy.py"
+    fake_agy.write_text(
+        "#!/usr/bin/env python3\n"
+        "import json, sys\n"
+        "from pathlib import Path\n"
+        f"p = Path({str(counter_file)!r})\n"
+        "n = int(p.read_text()) if p.exists() else 0\n"
+        "n += 1\n"
+        "p.write_text(str(n))\n"
+        "if n == 1:\n"
+        "    print('Eligibility check failed: Get \"https://www.googleapis.com/oauth2/v2/userinfo\": EOF', file=sys.stderr)\n"
+        "    sys.exit(1)\n"
+        "print(json.dumps({'event': 'result', 'conversation_id': 'c-retry-ok', 'text': 'recovered-after-retry'}), flush=True)\n",
+        encoding="utf-8",
+    )
+    fake_agy.chmod(0o755)
+
+    t = db.enqueue_task(prompt="flaky start", cwd=str(repo), mode="accept-edits", kind="agy", bus_dir=bus_dir)
+    cfg = WorkerConfig(
+        bus_dir=bus_dir,
+        agy_bin=str(fake_agy),
+        poll_interval=0.05,
+        startup_retry_max=2,
+        startup_retry_delay=0.1,
+        notify=False,
+    )
+    worker = AgyBusWorker(cfg)
+    claimed = db.claim_next_task(bus_dir=bus_dir)
+    assert claimed is not None
+    worker.execute_task(claimed)
+
+    done = db.get_task(t["task_id"], bus_dir=bus_dir)
+    assert done is not None
+    assert done["status"] == "done"
+    assert done["exit_code"] == 0
+    assert done["conversation_id"] == "c-retry-ok"
+    assert "recovered-after-retry" in (done["summary"] or "")
+    assert int(counter_file.read_text()) == 2
+    assert "[retry] transient startup error" in Path(done["log_path"]).read_text(encoding="utf-8")
+
+
+def test_idle_timeout_terminates_stalled_task(tmp_path: Path) -> None:
+    bus_dir = tmp_path / ".agy_bus"
+    db.init_db(bus_dir)
+    repo = tmp_path / "repo"
+    repo.mkdir()
+
+    t = db.enqueue_task(prompt="sleep 5", cwd=str(repo), mode="accept-edits", kind="shell", bus_dir=bus_dir)
+    cfg = WorkerConfig(
+        bus_dir=bus_dir,
+        poll_interval=0.05,
+        task_timeout=30,
+        idle_timeout=1,
+        notify=False,
+    )
+    worker = AgyBusWorker(cfg)
+    claimed = db.claim_next_task(bus_dir=bus_dir)
+    assert claimed is not None
+    worker.execute_task(claimed)
+
+    res = db.get_task(t["task_id"], bus_dir=bus_dir)
+    assert res is not None
+    assert res["status"] == "failed"
+    assert res["exit_code"] == 124
+    assert "stalled with no output" in (res["summary"] or "")
+
+
+def test_post_exit_cleans_up_orphaned_child_process(tmp_path: Path) -> None:
+    bus_dir = tmp_path / ".agy_bus"
+    db.init_db(bus_dir)
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    pid_file = tmp_path / "orphan.pid"
+    spawner = tmp_path / "spawn_orphan.py"
+    spawner.write_text(
+        "import subprocess\n"
+        f"p = subprocess.Popen(['sleep', '30'], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)\n"
+        f"open({str(pid_file)!r}, 'w').write(str(p.pid))\n",
+        encoding="utf-8",
+    )
+
+    t = db.enqueue_task(
+        prompt=f"{sys.executable} {spawner}",
+        cwd=str(repo),
+        mode="accept-edits",
+        kind="shell",
+        bus_dir=bus_dir,
+    )
+    cfg = WorkerConfig(bus_dir=bus_dir, poll_interval=0.05, notify=False)
+    worker = AgyBusWorker(cfg)
+    claimed = db.claim_next_task(bus_dir=bus_dir)
+    assert claimed is not None
+    worker.execute_task(claimed)
+
+    res = db.get_task(t["task_id"], bus_dir=bus_dir)
+    assert res is not None and res["status"] == "done"
+    orphan_pid = int(pid_file.read_text().strip())
+
+    # Allow OS a brief moment to reap the SIGTERM'd child process
+    deadline = time.monotonic() + 2.0
+    alive = True
+    while time.monotonic() < deadline:
+        try:
+            os.kill(orphan_pid, 0)
+            time.sleep(0.05)
+        except ProcessLookupError:
+            alive = False
+            break
+    assert not alive, f"Orphaned child process {orphan_pid} should have been cleaned up"
+
+
+def test_mcp_live_activity_corrupted_session_hint_and_worker_log_rotation(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import asyncio
+    import logging
+    from logging.handlers import RotatingFileHandler
+    from agy_bus import worker as worker_mod
+
+    bus_dir = tmp_path / ".agy_bus"
+    db.init_db(bus_dir)
+    monkeypatch.setenv("AGY_BUS_DIR", str(bus_dir))
+    repo = tmp_path / "repo"
+    repo.mkdir()
+
+    # 1. Running task returns last_log_age_seconds & last_activity
+    t_run = db.enqueue_task(prompt="running", cwd=str(repo), mode="accept-edits", kind="agy", bus_dir=bus_dir)
+    claimed = db.claim_next_task(bus_dir=bus_dir)
+    assert claimed is not None
+    Path(claimed["log_path"]).write_text("[init] start\n→ run_command pytest -q\n", encoding="utf-8")
+
+    st_run = asyncio.run(mcp_server.get_task_status(t_run["task_id"], wait_seconds=0))
+    assert st_run["status"] == "running"
+    assert isinstance(st_run.get("last_log_age_seconds"), float)
+    assert st_run.get("last_activity") == "→ run_command pytest -q"
+
+    # 2. Failed task with corrupted session error advises retrying WITHOUT conversation_id
+    db.complete_task(
+        t_run["task_id"],
+        status="failed",
+        exit_code=3,
+        summary="agy exited with code 3.\nagent executor error: tool call id call_123 not found in map",
+        conversation_id="bad-conv-123",
+        bus_dir=bus_dir,
+    )
+    st_fail = asyncio.run(mcp_server.get_task_status(t_run["task_id"], wait_seconds=0))
+    assert st_fail["status"] == "failed"
+    assert "WITHOUT conversation_id" in st_fail.get("hint", "")
+
+    # 3. Worker rotating file logger attaches RotatingFileHandler targeting worker.log
+    worker_mod._configure_worker_logging(bus_dir, attach_file=True)
+    try:
+        root_handlers = logging.getLogger().handlers
+        assert any(
+            isinstance(h, RotatingFileHandler) and Path(h.baseFilename).name == "worker.log"
+            for h in root_handlers
+        )
+    finally:
+        worker_mod._configure_worker_logging(bus_dir, attach_file=False)
+
+
 def test_version_matches_pyproject() -> None:
     import tomllib
 
