@@ -9,6 +9,7 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+from logging.handlers import RotatingFileHandler
 import sys
 import time
 from collections import deque
@@ -63,6 +64,10 @@ MODEL_TIER_SUFFIXES = ("-low", "-medium", "-high", "-xhigh", "-max")
 QUOTA_LOW_PERCENT = 20.0
 
 
+MCP_LOG_MAX_BYTES = 5 * 1024 * 1024
+MCP_LOG_BACKUP_COUNT = 2
+
+
 def _configure_logging(*, attach_file: bool = False) -> None:
     """Configure process logging.
 
@@ -74,7 +79,14 @@ def _configure_logging(*, attach_file: bool = False) -> None:
         try:
             logs_dir = db.get_logs_dir()
             logs_dir.mkdir(parents=True, exist_ok=True)
-            handlers.append(logging.FileHandler(logs_dir / "mcp_server.log", encoding="utf-8"))
+            handlers.append(
+                RotatingFileHandler(
+                    logs_dir / "mcp_server.log",
+                    maxBytes=MCP_LOG_MAX_BYTES,
+                    backupCount=MCP_LOG_BACKUP_COUNT,
+                    encoding="utf-8",
+                )
+            )
         except OSError:
             pass
     logging.basicConfig(
@@ -384,14 +396,15 @@ async def get_task_status(
     tail_lines: Annotated[int, Field(description="Number of log lines to return when include_log_tail=True (max 500).")] = 40,
     wait_seconds: Annotated[int, Field(description="Async non-blocking wait up to N seconds (0..15) for the task to reach a terminal state.")] = 0,
 ) -> dict[str, Any]:
-    """Query task status, elapsed time, exit code, concise summary (<=1500 chars), git_diff_stat, token_usage, denied_actions, and conversation_id.
+    """Query task status, elapsed time, exit code, concise summary (<=4000 chars), git_diff_stat, token_usage, denied_actions, and conversation_id.
     Poll with wait_seconds=12 (async non-blocking, max 15s); keep include_log_tail=False unless inspecting live progress or debugging failures.
     """
+    call_start = time.monotonic()
     safe_wait = max(0, min(int(wait_seconds), 15))
-    deadline = time.monotonic() + safe_wait
+    deadline = call_start + safe_wait
     task = db.get_task(task_id)
     while task is not None and task["status"] in ("pending", "running") and time.monotonic() < deadline:
-        await asyncio.sleep(0.5)
+        await asyncio.sleep(0.15)
         task = db.get_task(task_id)
 
     if task is None:
@@ -460,6 +473,17 @@ async def get_task_status(
 
     if include_log_tail:
         response["log_tail"] = _read_log_tail(task["log_path"], tail_lines)
+    wait_ms = int((time.monotonic() - call_start) * 1000)
+    truncated_flag = 1 if "...[truncated;" in (task.get("summary") or "") else 0
+    logger.info(
+        "tool=get_task_status task_id=%s kind=%s status=%s wait_ms=%d tail=%d truncated=%d",
+        task_id,
+        task.get("kind") or "agy",
+        task["status"],
+        wait_ms,
+        1 if include_log_tail else 0,
+        truncated_flag,
+    )
     return response
 
 

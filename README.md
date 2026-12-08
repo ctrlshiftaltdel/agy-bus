@@ -12,7 +12,7 @@
 [![Python 3.11+](https://img.shields.io/badge/Python-3.11%2B-3776AB?style=flat-square&logo=python&logoColor=white)](https://www.python.org/)
 [![MCP Stdio Server](https://img.shields.io/badge/MCP-Stdio%20Server-818CF8?style=flat-square)](https://modelcontextprotocol.io/)
 [![Platform](https://img.shields.io/badge/Platform-macOS-34D399?style=flat-square)](#quick-start)
-[![CI](https://img.shields.io/github/actions/workflow/status/backtomyfuture/agy-bus/ci.yml?branch=main&style=flat-square&label=CI)](https://github.com/backtomyfuture/agy-bus/actions/workflows/ci.yml)
+[![CI](https://img.shields.io/github/actions/workflow/status/ctrlshiftaltdel/agy-bus/ci.yml?branch=main&style=flat-square&label=CI)](https://github.com/ctrlshiftaltdel/agy-bus/actions/workflows/ci.yml)
 
 **English** | [简体中文](./README.zh-CN.md)
 
@@ -80,7 +80,7 @@
 ### Step 1: One-Line Install & Start macOS Background Worker
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/backtomyfuture/agy-bus/main/install.sh | bash
+curl -fsSL https://raw.githubusercontent.com/ctrlshiftaltdel/agy-bus/main/install.sh | bash
 ```
 
 <details>

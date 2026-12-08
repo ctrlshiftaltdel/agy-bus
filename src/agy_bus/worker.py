@@ -23,6 +23,7 @@ import threading
 import time
 from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import dataclass
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import IO, Any
 
@@ -53,15 +54,17 @@ def _default_agy_bin() -> str:
 
 
 DEFAULT_AGY_BIN = _default_agy_bin()
-DEFAULT_POLL_INTERVAL = 1.5
-DEFAULT_MAX_WORKERS = 2
+DEFAULT_POLL_INTERVAL = 0.2
+DEFAULT_MAX_WORKERS = 3
+DEFAULT_MAX_SHELL_WORKERS = 5
 DEFAULT_TASK_TIMEOUT = 1800
 DEFAULT_CAPABILITIES_INTERVAL = 600.0
 DEFAULT_HEARTBEAT_INTERVAL = 20.0
 DEFAULT_PRUNE_INTERVAL = 86400.0
 DEFAULT_RETENTION_DAYS = 14
 DEFAULT_RETENTION_MIN = 50
-MAX_SUMMARY_CHARS = 1500
+DEFAULT_SHELL_NOTIFY_THRESHOLD_SECONDS = 60.0
+MAX_SUMMARY_CHARS = 4000
 MAX_GIT_DIFF_CHARS = 600
 
 
@@ -78,6 +81,7 @@ class WorkerConfig:
     agy_bin: str = DEFAULT_AGY_BIN
     poll_interval: float = DEFAULT_POLL_INTERVAL
     max_workers: int = DEFAULT_MAX_WORKERS
+    max_shell_workers: int = DEFAULT_MAX_SHELL_WORKERS
     task_timeout: int = DEFAULT_TASK_TIMEOUT
     notify: bool = True
     allow_skip_permissions: bool = True
@@ -95,6 +99,10 @@ class WorkerConfig:
             agy_bin=os.environ.get("AGY_BIN", DEFAULT_AGY_BIN),
             poll_interval=max(0.1, float(os.environ.get("AGY_POLL_INTERVAL", str(DEFAULT_POLL_INTERVAL)))),
             max_workers=max(1, int(os.environ.get("AGY_MAX_WORKERS", str(DEFAULT_MAX_WORKERS)))),
+            max_shell_workers=max(
+                1,
+                int(os.environ.get("AGY_MAX_SHELL_WORKERS", str(DEFAULT_MAX_SHELL_WORKERS))),
+            ),
             task_timeout=max(1, int(os.environ.get("AGY_TASK_TIMEOUT", str(DEFAULT_TASK_TIMEOUT)))),
             notify=_env_bool("AGY_NOTIFY", default=True),
             allow_skip_permissions=_env_bool("AGY_ALLOW_SKIP_PERMISSIONS", default=True),
@@ -171,8 +179,56 @@ def _extract_summary_text(obj: Any) -> str | None:
     return None
 
 
-def parse_agy_output(stdout: str, stderr: str) -> tuple[str | None, str]:
+def parse_agy_error(stdout: str, stderr: str) -> str | None:
+    """Extract the primary failure reason from agy stream-json result or AGY_ERROR stderr."""
+    result_error: str | None = None
+    for obj in _iter_json_lines(stdout):
+        if obj.get("event") == "result" and isinstance(obj.get("result"), dict):
+            err = obj["result"].get("error")
+            if isinstance(err, str) and err.strip():
+                result_error = err.strip()
+        elif isinstance(obj.get("error"), str) and obj["error"].strip():
+            result_error = obj["error"].strip()
+
+    stderr_error: str | None = None
+    for line in stderr.splitlines():
+        marker = "AGY_ERROR:"
+        if marker in line:
+            raw_json = line.split(marker, 1)[1].strip()
+            try:
+                payload = json.loads(raw_json)
+            except json.JSONDecodeError:
+                continue
+            if isinstance(payload, dict):
+                for key in ("short_error", "error", "message"):
+                    val = payload.get(key)
+                    if isinstance(val, str) and val.strip():
+                        stderr_error = val.strip()
+                        break
+
+    if stderr_error:
+        return stderr_error
+    if result_error:
+        return result_error
+    if stderr.strip():
+        return stderr.strip()
+    return None
+
+
+def is_quota_exhausted_error(stdout: str, stderr: str) -> bool:
+    """Return True when agy failed due to a 429 / RESOURCE_EXHAUSTED quota error."""
+    combined = f"{parse_agy_error(stdout, stderr) or ''}\n{stderr}".lower()
+    return any(
+        token in combined
+        for token in ("resource_exhausted", "code 429", "\"error_code\":429", "\"error_code\": 429", "quota reached")
+    )
+
+
+def parse_agy_output(stdout: str, stderr: str, *, prefer_error: bool = False) -> tuple[str | None, str]:
     """Parse agy stdout/stderr supporting single JSON, NDJSON, and plain-text fallback.
+
+    When ``prefer_error`` is True (non-zero exit), structured error payloads from
+    ``result.error`` or ``AGY_ERROR`` on stderr take precedence over earlier assistant text.
 
     Returns:
         (conversation_id, truncated_summary)
@@ -213,6 +269,11 @@ def parse_agy_output(stdout: str, stderr: str) -> tuple[str | None, str]:
                 summary_text = last_text
             elif last_obj is not None:
                 summary_text = json.dumps(last_obj, ensure_ascii=False)
+
+    if prefer_error:
+        err_text = parse_agy_error(stdout, stderr)
+        if err_text:
+            summary_text = err_text
 
     # 3. Plain-text fallback
     if not summary_text:
@@ -488,6 +549,7 @@ def collect_agy_capabilities(config: WorkerConfig, started_at: str) -> dict[str,
         "agy_bin": config.agy_bin,
         "agy_version": version_out,
         "max_workers": config.max_workers,
+        "max_shell_workers": config.max_shell_workers,
         "default_task_timeout": config.task_timeout,
         "allow_skip_permissions": config.allow_skip_permissions,
         "allow_host_commands": config.allow_host_commands,
@@ -500,8 +562,46 @@ def collect_agy_capabilities(config: WorkerConfig, started_at: str) -> dict[str,
     }
 
 
-def collect_git_diff_stat(cwd: str) -> str | None:
-    """Collect a compact git status + diff stat snapshot if cwd is a git repository."""
+def _get_git_head(cwd: str) -> str | None:
+    """Return current HEAD commit SHA if cwd is inside a git repository, else None."""
+    git_bin = shutil.which("git")
+    if not git_bin or not Path(cwd).is_dir():
+        return None
+    try:
+        proc = subprocess.run(
+            [git_bin, "rev-parse", "HEAD"],
+            cwd=cwd,
+            capture_output=True,
+            text=True,
+            timeout=3,
+            check=False,
+        )
+        if proc.returncode == 0:
+            sha = (proc.stdout or "").strip()
+            return sha or None
+        return None
+    except Exception:
+        return None
+
+
+def _compute_queue_wait_ms(created_at: str | None, started_at: str | None) -> int:
+    """Compute queue wait duration in milliseconds between created_at and started_at."""
+    if not created_at or not started_at:
+        return -1
+    try:
+        c_dt = datetime.fromisoformat(created_at)
+        s_dt = datetime.fromisoformat(started_at)
+        if c_dt.tzinfo is None:
+            c_dt = c_dt.replace(tzinfo=timezone.utc)
+        if s_dt.tzinfo is None:
+            s_dt = s_dt.replace(tzinfo=timezone.utc)
+        return max(0, int((s_dt - c_dt).total_seconds() * 1000))
+    except ValueError:
+        return -1
+
+
+def collect_git_diff_stat(cwd: str, start_head: str | None = None) -> str | None:
+    """Collect a compact git status + diff stat snapshot (or committed delta if HEAD advanced)."""
     git_bin = shutil.which("git")
     if not git_bin or not Path(cwd).is_dir():
         return None
@@ -531,6 +631,20 @@ def collect_git_diff_stat(cwd: str) -> str | None:
             parts.append(status_out)
         if diff_out:
             parts.append(diff_out)
+        if not parts and start_head:
+            cur_head = _get_git_head(cwd)
+            if cur_head and cur_head != start_head:
+                commit_diff = subprocess.run(
+                    [git_bin, "diff", "--stat", f"{start_head}..{cur_head}"],
+                    cwd=cwd,
+                    capture_output=True,
+                    text=True,
+                    timeout=3,
+                    check=False,
+                )
+                commit_out = (commit_diff.stdout or "").strip() if commit_diff.returncode == 0 else ""
+                if commit_out:
+                    parts.append(f"commits {start_head[:7]}..{cur_head[:7]}:\n{commit_out}")
         if not parts:
             return None
         return truncate_summary("\n\n".join(parts), MAX_GIT_DIFF_CHARS)
@@ -595,7 +709,8 @@ class AgyBusWorker:
         self.config = config or WorkerConfig.from_env()
         self._lock = threading.Lock()
         self._busy_cwds: set[str] = set()
-        self._active_futures: set[Future[None]] = set()
+        self._active_agy_futures: set[Future[None]] = set()
+        self._active_shell_futures: set[Future[None]] = set()
         self._shutdown = threading.Event()
         self._started_at = db.utc_now_iso()
         self._cached_capabilities: dict[str, Any] = {}
@@ -607,22 +722,32 @@ class AgyBusWorker:
         """Signal the polling loop to stop claiming new tasks."""
         self._shutdown.set()
 
+    def _invalidate_capabilities_cache(self) -> None:
+        """Force the next main-loop tick to refresh capabilities/usage immediately."""
+        with self._lock:
+            self._last_capabilities_ts = 0.0
+
     def _refresh_capabilities_if_needed(self, force: bool = False) -> None:
         now_mono = time.monotonic()
-        if force or (now_mono - self._last_capabilities_ts >= self.config.capabilities_interval):
+        with self._lock:
+            last_caps_ts = self._last_capabilities_ts
+            last_hb_ts = self._last_heartbeat_ts
+        if force or (now_mono - last_caps_ts >= self.config.capabilities_interval):
             try:
                 self._cached_capabilities = collect_agy_capabilities(self.config, self._started_at)
                 db.write_capabilities(self._cached_capabilities, bus_dir=self.config.bus_dir)
-                self._last_capabilities_ts = now_mono
-                self._last_heartbeat_ts = now_mono
+                with self._lock:
+                    self._last_capabilities_ts = now_mono
+                    self._last_heartbeat_ts = now_mono
             except Exception as exc:
                 logger.debug("Failed to refresh capabilities: %s", exc)
-        elif now_mono - self._last_heartbeat_ts >= self.config.heartbeat_interval:
+        elif now_mono - last_hb_ts >= self.config.heartbeat_interval:
             try:
                 if self._cached_capabilities:
                     self._cached_capabilities["heartbeat_at"] = db.utc_now_iso()
                     db.write_capabilities(self._cached_capabilities, bus_dir=self.config.bus_dir)
-                    self._last_heartbeat_ts = now_mono
+                    with self._lock:
+                        self._last_heartbeat_ts = now_mono
             except Exception as exc:
                 logger.debug("Failed to update worker heartbeat: %s", exc)
 
@@ -680,7 +805,20 @@ class AgyBusWorker:
         log_path = task["log_path"]
         effective_timeout = int(task["timeout_seconds"]) if task.get("timeout_seconds") else self.config.task_timeout
 
-        logger.info("Starting task %s in %s (timeout=%ds)", task_id, cwd, effective_timeout)
+        kind = task.get("kind") or "agy"
+        is_shell = kind == "shell"
+        exec_start_mono = time.monotonic()
+        queue_ms = _compute_queue_wait_ms(task.get("created_at"), task.get("started_at"))
+        start_git_head = _get_git_head(cwd) if (not is_shell and task.get("mode") != "plan") else None
+
+        logger.info(
+            "Starting task %s kind=%s in %s (timeout=%ds queue_ms=%d)",
+            task_id,
+            kind,
+            cwd,
+            effective_timeout,
+            queue_ms,
+        )
 
         status = "failed"
         exit_code: int | None = None
@@ -711,8 +849,6 @@ class AgyBusWorker:
                 except OSError:
                     pass
                 log_at_line_start = line.endswith("\n")
-
-        is_shell = (task.get("kind") or "agy") == "shell"
         try:
             if is_shell:
                 cmd = build_shell_command(
@@ -837,8 +973,8 @@ class AgyBusWorker:
                         summary = truncate_summary(f"{note}\n{partial}" if partial and partial != "(no output)" else note)
                     else:
                         exit_code = proc.returncode
-                        conv_id, parsed_summary = parse_agy_output(stdout, stderr)
                         if exit_code == 0:
+                            conv_id, parsed_summary = parse_agy_output(stdout, stderr)
                             status = "done"
                             summary = parsed_summary
                             if denied_actions:
@@ -850,11 +986,18 @@ class AgyBusWorker:
                                 )
                                 summary = truncate_summary(f"WARNING: {note}\n{parsed_summary}")
                             if task.get("mode") != "plan":
-                                git_diff_stat = collect_git_diff_stat(cwd)
+                                git_diff_stat = collect_git_diff_stat(cwd, start_head=start_git_head)
                         else:
+                            conv_id, parsed_summary = parse_agy_output(stdout, stderr, prefer_error=True)
                             status = "failed"
                             prefix = f"agy exited with code {exit_code}."
                             summary = truncate_summary(f"{prefix}\n{parsed_summary}" if parsed_summary else prefix)
+                            if is_quota_exhausted_error(stdout, stderr):
+                                logger.warning(
+                                    "Quota exhausted on %s; forcing capabilities/usage refresh",
+                                    task_id,
+                                )
+                                self._invalidate_capabilities_cache()
         except PermissionError as exc:
             exit_code = -3
             note = str(exc)
@@ -901,41 +1044,78 @@ class AgyBusWorker:
                 bus_dir=self.config.bus_dir,
             )
 
+            run_s = round(max(0.0, time.monotonic() - exec_start_mono), 2)
+            should_notify = self.config.notify and (
+                not is_shell or run_s >= DEFAULT_SHELL_NOTIFY_THRESHOLD_SECONDS
+            )
+            truncated_flag = 1 if "...[truncated;" in summary else 0
+            diff_stat_flag = 1 if git_diff_stat else 0
+
             with self._lock:
                 self._busy_cwds.discard(canonical_cwd)
+                active_agy = len(self._active_agy_futures)
+                active_shell = len(self._active_shell_futures)
 
-            logger.info("Finished task %s -> status=%s exit_code=%s", task_id, status, exit_code)
+            log_fn = logger.warning if (status == "failed" or exit_code == 124) else logger.info
+            log_fn(
+                "Finished task %s kind=%s status=%s exit_code=%s queue_ms=%d run_s=%.2f "
+                "truncated=%d diff_stat=%d notify=%d active_agy=%d/%d active_shell=%d/%d",
+                task_id,
+                kind,
+                status,
+                exit_code,
+                queue_ms,
+                run_s,
+                truncated_flag,
+                diff_stat_flag,
+                1 if should_notify else 0,
+                active_agy,
+                self.config.max_workers,
+                active_shell,
+                self.config.max_shell_workers,
+            )
 
-            if self.config.notify:
+            if should_notify:
                 send_notification(
                     title=f"agy-bus: {status}",
                     message=f"{task_id} ({Path(cwd).name}) exit={exit_code}",
                 )
 
     def _poll_and_dispatch(self, executor: ThreadPoolExecutor) -> int:
-        """Claim and dispatch up to available worker capacity. Returns count dispatched."""
+        """Claim and dispatch up to available per-kind worker capacity. Returns count dispatched."""
         dispatched = 0
         while not self._shutdown.is_set():
             with self._lock:
-                if len(self._active_futures) >= self.config.max_workers:
+                allowed_kinds: list[str] = []
+                if len(self._active_agy_futures) < self.config.max_workers:
+                    allowed_kinds.append("agy")
+                if len(self._active_shell_futures) < self.config.max_shell_workers:
+                    allowed_kinds.append("shell")
+                if not allowed_kinds:
                     break
                 busy_snapshot = set(self._busy_cwds)
 
-            task = db.claim_next_task(busy_cwds=busy_snapshot, bus_dir=self.config.bus_dir)
+            task = db.claim_next_task(
+                busy_cwds=busy_snapshot,
+                bus_dir=self.config.bus_dir,
+                allowed_kinds=allowed_kinds,
+            )
             if task is None:
                 break
 
             canonical_cwd = db.canonicalize_cwd(task["cwd"])
+            is_shell = (task.get("kind") or "agy") == "shell"
             with self._lock:
                 self._busy_cwds.add(canonical_cwd)
 
             fut = executor.submit(self.execute_task, task)
+            target_pool = self._active_shell_futures if is_shell else self._active_agy_futures
             with self._lock:
-                self._active_futures.add(fut)
+                target_pool.add(fut)
 
-            def _on_done(done_fut: Future[None]) -> None:
+            def _on_done(done_fut: Future[None], pool: set[Future[None]] = target_pool) -> None:
                 with self._lock:
-                    self._active_futures.discard(done_fut)
+                    pool.discard(done_fut)
                 exc = done_fut.exception()
                 if exc is not None:
                     logger.error("Unhandled exception in worker thread: %s", exc)
@@ -955,18 +1135,20 @@ class AgyBusWorker:
         self._refresh_capabilities_if_needed(force=True)
         self._prune_if_needed()
 
+        total_workers = self.config.max_workers + self.config.max_shell_workers
         logger.info(
-            "Worker started (bus_dir=%s, agy_bin=%s, max_workers=%d, poll=%.2fs, timeout=%ds, notify=%s, allow_skip_permissions=%s)",
+            "Worker started (bus_dir=%s, agy_bin=%s, max_workers=%d, max_shell_workers=%d, poll=%.2fs, timeout=%ds, notify=%s, allow_skip_permissions=%s)",
             self.config.bus_dir,
             self.config.agy_bin,
             self.config.max_workers,
+            self.config.max_shell_workers,
             self.config.poll_interval,
             self.config.task_timeout,
             self.config.notify,
             self.config.allow_skip_permissions,
         )
 
-        with ThreadPoolExecutor(max_workers=self.config.max_workers, thread_name_prefix="agy-worker") as executor:
+        with ThreadPoolExecutor(max_workers=total_workers, thread_name_prefix="agy-worker") as executor:
             while not self._shutdown.is_set():
                 self._refresh_capabilities_if_needed(force=False)
                 self._prune_if_needed()

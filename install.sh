@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-REPO_URL="https://github.com/backtomyfuture/agy-bus.git"
-TARBALL_URL="https://github.com/backtomyfuture/agy-bus/archive/refs/heads/main.tar.gz"
+REPO_URL="https://github.com/ctrlshiftaltdel/agy-bus.git"
+TARBALL_URL="https://github.com/ctrlshiftaltdel/agy-bus/archive/refs/heads/main.tar.gz"
 UV_INSTALL_URL="https://astral.sh/uv/install.sh"
 
 export PATH="$HOME/.local/bin:$HOME/.cargo/bin:/opt/homebrew/bin:/usr/local/bin:$PATH"
@@ -21,7 +21,7 @@ usage() {
   cat <<'EOF'
 Usage / 用法:
   install.sh [options]
-  curl -fsSL https://raw.githubusercontent.com/backtomyfuture/agy-bus/main/install.sh | bash -s -- [options]
+  curl -fsSL https://raw.githubusercontent.com/ctrlshiftaltdel/agy-bus/main/install.sh | bash -s -- [options]
 
 Options / 选项:
   --dir <path>                 Install directory (default: $HOME/.agy-bus, or env AGY_BUS_INSTALL_DIR)

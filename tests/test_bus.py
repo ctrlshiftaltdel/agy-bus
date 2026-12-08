@@ -22,7 +22,9 @@ from agy_bus.worker import (
     WorkerConfig,
     build_agy_command,
     format_stream_line,
+    is_quota_exhausted_error,
     parse_agents_output,
+    parse_agy_error,
     parse_agy_output,
     parse_models_output,
     parse_run_stats,
@@ -122,9 +124,26 @@ elif fmt == "ndjson":
 elif fmt == "text":
     print("Plain text fallback output from mock agy", flush=True)
 elif fmt == "long":
-    print(json.dumps({"conversation_id": "conv-long-003", "result": "A" * 3000}), flush=True)
+    print(json.dumps({"conversation_id": "conv-long-003", "result": "A" * 5000}), flush=True)
 elif fmt == "stderr_fail":
     print("fatal mock error on stderr", file=sys.stderr, flush=True)
+elif fmt == "quota_429":
+    print(json.dumps({"event": "init", "conversation_id": "conv-429-001"}), flush=True)
+    print(json.dumps({"event": "step_update", "step_update": {"text_delta": "I will start by checking the repo."}}), flush=True)
+    err_payload = json.dumps({
+        "short_error": "RESOURCE_EXHAUSTED (code 429): Third-party quota reached. Resets in 1h.",
+        "status": "RESOURCE_EXHAUSTED",
+        "error_code": 429,
+    })
+    print(f"AGY_ERROR: {err_payload}", file=sys.stderr, flush=True)
+    print(json.dumps({
+        "event": "result",
+        "result": {
+            "status": "ERROR",
+            "num_turns": 1,
+            "error": "Third-party quota reached. Resets in 1h.",
+        },
+    }), flush=True)
 elif fmt == "stream_stats":
     print(json.dumps({"event": "init", "conversation_id": "conv-stats-1"}), flush=True)
     print(json.dumps({
@@ -1139,6 +1158,269 @@ def test_run_host_command_and_disable_guard(
     finally:
         worker.stop()
         thread.join(timeout=5)
+
+
+def test_prefer_error_surfaces_429_over_earlier_text_and_invalidates_caps(
+    tmp_path: Path,
+    mock_agy: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    stdout = "\n".join([
+        json.dumps({"event": "init", "conversation_id": "conv-429-unit"}),
+        json.dumps({"event": "step_update", "step_update": {"text": "I will start by inspecting files."}}),
+        json.dumps({
+            "event": "result",
+            "result": {"status": "ERROR", "error": "Third-party quota reached."},
+        }),
+    ])
+    err_json = json.dumps({
+        "short_error": "RESOURCE_EXHAUSTED (code 429): Third-party quota reached.",
+        "status": "RESOURCE_EXHAUSTED",
+        "error_code": 429,
+    })
+    stderr = f"error: Third-party quota reached.\nAGY_ERROR: {err_json}\n"
+    assert "RESOURCE_EXHAUSTED (code 429)" in (parse_agy_error(stdout, stderr) or "")
+    assert is_quota_exhausted_error(stdout, stderr) is True
+
+    conv_id, err_summary = parse_agy_output(stdout, stderr, prefer_error=True)
+    assert conv_id == "conv-429-unit"
+    assert "RESOURCE_EXHAUSTED (code 429)" in err_summary
+    assert "I will start" not in err_summary
+
+    bus_dir = tmp_path / "bus_429"
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    monkeypatch.setenv("AGY_BUS_DIR", str(bus_dir))
+
+    worker = AgyBusWorker(
+        WorkerConfig(
+            bus_dir=bus_dir,
+            agy_bin=str(mock_agy),
+            poll_interval=0.05,
+            max_workers=1,
+            max_shell_workers=1,
+            capabilities_interval=600.0,
+            task_timeout=10,
+            notify=False,
+        )
+    )
+    thread = threading.Thread(target=worker.run_forever, daemon=True)
+    thread.start()
+    try:
+        deadline = time.monotonic() + 5.0
+        initial_refreshed_at = None
+        while time.monotonic() < deadline:
+            caps = db.read_capabilities(bus_dir)
+            if caps and caps.get("capabilities_refreshed_at"):
+                initial_refreshed_at = caps["capabilities_refreshed_at"]
+                break
+            time.sleep(0.05)
+        assert initial_refreshed_at is not None
+
+        enq = db.enqueue_task(prompt="fmt=quota_429 exit=3", cwd=str(repo), bus_dir=bus_dir)
+        res = _wait_for_statuses(bus_dir, [enq["task_id"]], {"done", "failed"})
+        final = res[enq["task_id"]]
+        assert final["status"] == "failed"
+        assert final["exit_code"] == 3
+        assert final["conversation_id"] == "conv-429-001"
+        assert "RESOURCE_EXHAUSTED (code 429)" in (final["summary"] or "")
+        assert "I will start" not in (final["summary"] or "")
+
+        refreshed = False
+        deadline = time.monotonic() + 5.0
+        while time.monotonic() < deadline:
+            caps = db.read_capabilities(bus_dir)
+            if caps and caps.get("capabilities_refreshed_at") != initial_refreshed_at:
+                refreshed = True
+                break
+            time.sleep(0.05)
+        assert refreshed, "Expected 429 failure to trigger immediate capabilities refresh"
+    finally:
+        worker.stop()
+        thread.join(timeout=5)
+
+
+def test_separate_agy_and_shell_pools_and_defaults(
+    tmp_path: Path,
+    mock_agy: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.delenv("AGY_POLL_INTERVAL", raising=False)
+    monkeypatch.delenv("AGY_MAX_WORKERS", raising=False)
+    monkeypatch.delenv("AGY_MAX_SHELL_WORKERS", raising=False)
+    defaults = WorkerConfig.from_env()
+    assert defaults.poll_interval == 0.2
+    assert defaults.max_workers == 3
+    assert defaults.max_shell_workers == 5
+
+    monkeypatch.setenv("AGY_MAX_SHELL_WORKERS", "7")
+    assert WorkerConfig.from_env().max_shell_workers == 7
+
+    bus_dir = tmp_path / "bus_kinds"
+    d1, d2, d3 = tmp_path / "d1", tmp_path / "d2", tmp_path / "d3"
+    for d in (d1, d2, d3):
+        d.mkdir()
+    t_shell_1 = db.enqueue_task(prompt="echo s1", cwd=str(d1), kind="shell", bus_dir=bus_dir)
+    t_agy_1 = db.enqueue_task(prompt="fmt=json", cwd=str(d2), kind="agy", bus_dir=bus_dir)
+
+    assert db.claim_next_task(allowed_kinds=[], bus_dir=bus_dir) is None
+    claimed_agy = db.claim_next_task(allowed_kinds=["agy"], bus_dir=bus_dir)
+    assert claimed_agy is not None and claimed_agy["id"] == t_agy_1["task_id"]
+    assert db.claim_next_task(allowed_kinds=["agy"], bus_dir=bus_dir) is None
+    claimed_shell = db.claim_next_task(allowed_kinds=["shell"], bus_dir=bus_dir)
+    assert claimed_shell is not None and claimed_shell["id"] == t_shell_1["task_id"]
+
+    bus_pool = tmp_path / "bus_pool"
+    trace_file = tmp_path / "pool_trace.jsonl"
+    trace_script = tmp_path / "shell_trace.py"
+    trace_script.write_text(
+        "import json, sys, time\n"
+        "tag, path = sys.argv[1], sys.argv[2]\n"
+        "s = time.time(); time.sleep(0.4); e = time.time()\n"
+        "with open(path, 'a', encoding='utf-8') as fh:\n"
+        "    fh.write(json.dumps({'tag': tag, 'start': s, 'end': e}) + '\\n')\n",
+        encoding="utf-8",
+    )
+    s1 = db.enqueue_task(
+        prompt=f"{sys.executable} {trace_script} s1 {trace_file}",
+        cwd=str(d1),
+        kind="shell",
+        bus_dir=bus_pool,
+    )
+    s2 = db.enqueue_task(
+        prompt=f"{sys.executable} {trace_script} s2 {trace_file}",
+        cwd=str(d2),
+        kind="shell",
+        bus_dir=bus_pool,
+    )
+    a1 = db.enqueue_task(
+        prompt=f"tag=a1 sleep=0.4 trace={trace_file}",
+        cwd=str(d3),
+        kind="agy",
+        bus_dir=bus_pool,
+    )
+
+    worker = AgyBusWorker(
+        WorkerConfig(
+            bus_dir=bus_pool,
+            agy_bin=str(mock_agy),
+            poll_interval=0.05,
+            max_workers=1,
+            max_shell_workers=2,
+            task_timeout=10,
+            notify=False,
+        )
+    )
+    thread = threading.Thread(target=worker.run_forever, daemon=True)
+    thread.start()
+    try:
+        res = _wait_for_statuses(bus_pool, [s1["task_id"], s2["task_id"], a1["task_id"]], {"done", "failed"})
+        assert all(r["status"] == "done" for r in res.values())
+        caps = db.read_capabilities(bus_pool)
+        assert caps is not None and caps["max_shell_workers"] == 2
+    finally:
+        worker.stop()
+        thread.join(timeout=5)
+
+    records = {
+        json.loads(line)["tag"]: json.loads(line)
+        for line in trace_file.read_text(encoding="utf-8").splitlines()
+        if line.strip()
+    }
+    assert set(records.keys()) == {"s1", "s2", "a1"}
+    assert min(records["s1"]["end"], records["a1"]["end"]) > max(records["s1"]["start"], records["a1"]["start"])
+    assert min(records["s2"]["end"], records["a1"]["end"]) > max(records["s2"]["start"], records["a1"]["start"])
+
+
+def test_summary_limit_committed_git_diff_stat_and_observability(
+    tmp_path: Path,
+    mock_agy: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    import logging
+    from logging.handlers import RotatingFileHandler
+    from agy_bus import worker as worker_mod
+
+    assert MAX_SUMMARY_CHARS == 4000
+
+    # 1. git_diff_stat captures committed delta when working tree is clean after auto-commit
+    repo = tmp_path / "git_committed"
+    repo.mkdir()
+    subprocess.run(["git", "init", "-q"], cwd=repo, check=True)
+    subprocess.run(["git", "config", "user.email", "test@example.com"], cwd=repo, check=True)
+    subprocess.run(["git", "config", "user.name", "Tester"], cwd=repo, check=True)
+    (repo / "mod.py").write_text("x = 1\n", encoding="utf-8")
+    subprocess.run(["git", "add", "mod.py"], cwd=repo, check=True)
+    subprocess.run(["git", "commit", "-q", "-m", "init"], cwd=repo, check=True)
+    start_sha = worker_mod._get_git_head(str(repo))
+    assert start_sha is not None
+
+    (repo / "mod.py").write_text("x = 2\ny = 3\n", encoding="utf-8")
+    subprocess.run(["git", "add", "mod.py"], cwd=repo, check=True)
+    subprocess.run(["git", "commit", "-q", "-m", "feat"], cwd=repo, check=True)
+
+    assert worker_mod.collect_git_diff_stat(str(repo)) is None
+    committed_stat = worker_mod.collect_git_diff_stat(str(repo), start_head=start_sha) or ""
+    assert "commits " in committed_stat and "mod.py" in committed_stat
+
+    # 2. Short shell tasks skip desktop notification; failed tasks log WARNING with metrics
+    notified: list[tuple[str, str]] = []
+    monkeypatch.setattr(worker_mod, "send_notification", lambda title, message: notified.append((title, message)))
+
+    bus_dir = tmp_path / "bus_obs"
+    t_shell_ok = db.enqueue_task(prompt="echo hi", cwd=str(repo), kind="shell", bus_dir=bus_dir)
+    t_shell_fail = db.enqueue_task(prompt="echo oops >&2 && exit 2", cwd=str(repo), kind="shell", bus_dir=bus_dir)
+    t_agy_ok = db.enqueue_task(prompt="fmt=json", cwd=str(repo), kind="agy", bus_dir=bus_dir)
+
+    worker = AgyBusWorker(
+        WorkerConfig(
+            bus_dir=bus_dir,
+            agy_bin=str(mock_agy),
+            poll_interval=0.05,
+            max_workers=1,
+            max_shell_workers=1,
+            task_timeout=10,
+            notify=True,
+        )
+    )
+    caplog.set_level(logging.INFO, logger="agy_bus.worker")
+    thread = threading.Thread(target=worker.run_forever, daemon=True)
+    thread.start()
+    try:
+        res = _wait_for_statuses(
+            bus_dir,
+            [t_shell_ok["task_id"], t_shell_fail["task_id"], t_agy_ok["task_id"]],
+            {"done", "failed"},
+        )
+        assert res[t_shell_ok["task_id"]]["status"] == "done"
+        assert res[t_shell_fail["task_id"]]["status"] == "failed"
+        assert res[t_agy_ok["task_id"]]["status"] == "done"
+    finally:
+        worker.stop()
+        thread.join(timeout=5)
+
+    assert len(notified) == 1
+    assert t_agy_ok["task_id"] in notified[0][1]
+
+    warn_msgs = [r.getMessage() for r in caplog.records if r.levelno == logging.WARNING]
+    assert any(
+        t_shell_fail["task_id"] in m
+        and "queue_ms=" in m
+        and "run_s=" in m
+        and "truncated=" in m
+        and "active_shell=" in m
+        for m in warn_msgs
+    )
+
+    # 3. MCP logging uses RotatingFileHandler
+    monkeypatch.setenv("AGY_BUS_DIR", str(bus_dir))
+    mcp_server._configure_logging(attach_file=True)
+    try:
+        root_handlers = logging.getLogger().handlers
+        assert any(isinstance(h, RotatingFileHandler) for h in root_handlers)
+    finally:
+        mcp_server._configure_logging(attach_file=False)
 
 
 def test_version_matches_pyproject() -> None:

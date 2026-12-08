@@ -11,9 +11,9 @@ dependencies = [
 ]
 
 [project.urls]
-Homepage = "https://github.com/backtomyfuture/agy-bus"
-Repository = "https://github.com/backtomyfuture/agy-bus"
-Issues = "https://github.com/backtomyfuture/agy-bus/issues"
+Homepage = "https://github.com/ctrlshiftaltdel/agy-bus"
+Repository = "https://github.com/ctrlshiftaltdel/agy-bus"
+Issues = "https://github.com/ctrlshiftaltdel/agy-bus/issues"
 
 [dependency-groups]
 dev = [

@@ -22,9 +22,11 @@
         <key>AGY_BIN</key>
         <string>__AGY_BIN__</string>
         <key>AGY_POLL_INTERVAL</key>
-        <string>1.5</string>
+        <string>0.2</string>
         <key>AGY_MAX_WORKERS</key>
-        <string>2</string>
+        <string>3</string>
+        <key>AGY_MAX_SHELL_WORKERS</key>
+        <string>5</string>
         <key>AGY_TASK_TIMEOUT</key>
         <string>1800</string>
         <key>AGY_NOTIFY</key>

@@ -412,8 +412,19 @@ def enqueue_task(
 def claim_next_task(
     busy_cwds: Iterable[str] = (),
     bus_dir: str | Path | None = None,
+    allowed_kinds: Iterable[str] | None = None,
 ) -> dict[str, Any] | None:
-    """Atomically claim the oldest pending task whose cwd is not currently busy."""
+    """Atomically claim the oldest pending task whose cwd is not currently busy.
+
+    When ``allowed_kinds`` is provided, only tasks whose ``kind`` is in that set
+    are eligible to be claimed.
+    """
+    allowed_set: set[str] | None = None
+    if allowed_kinds is not None:
+        allowed_set = {k for k in allowed_kinds if k in VALID_KINDS}
+        if not allowed_set:
+            return None
+
     busy_set = {canonicalize_cwd(c) for c in busy_cwds if c}
 
     with _db_conn(bus_dir) as conn:
@@ -437,6 +448,9 @@ def claim_next_task(
 
             selected: sqlite3.Row | None = None
             for row in pending_rows:
+                row_kind = row["kind"] or "agy"
+                if allowed_set is not None and row_kind not in allowed_set:
+                    continue
                 if canonicalize_cwd(row["cwd"]) not in busy_set:
                     selected = row
                     break
