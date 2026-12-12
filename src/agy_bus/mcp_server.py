@@ -34,7 +34,7 @@ agy-bus bridges this client with the local `agy` CLI through an asynchronous SQL
 Operating rules:
 1. Gemini-first to save agy quota:
    - Handle reading, planning, code review, and normal file edits yourself in this Gemini Task chat (Connected Folders) — 0 agy tokens.
-   - For deterministic host-side commands outside the sandbox (pytest/.venv/uv/Python 3.11+, builds, linters, git commit/push, gh pr, SSH), use `run_host_command` (0 agy tokens, 1-5s, inherits full host PATH/Keychain/gitconfig).
+   - For deterministic host-side commands outside the sandbox (pytest/.venv/uv/Python 3.11+, builds, linters, git commit/push, gh pr, SSH), use `run_host_command` (0 agy tokens, 1-5s, inherits full host PATH/Keychain/gitconfig). Set `read_only=True` for non-mutating inspection commands so they bypass same-cwd locking. For long-running mutating/batch scripts (e.g. audio/build pipelines), pass an explicit `timeout_seconds` (e.g. 600-900) instead of relying on the 120s default; for CI waits, prefer a bounded polling loop over an unbounded `--watch`.
    - Use `enqueue_task` (spawns `agy` AI agent) only when you need autonomous multi-turn coding/debugging, cross-repo parallel refactors, or independent cross-check reviews. Batch commands into a single shell call when possible.
    - Call `get_agy_capabilities` first if you need to check Worker liveness, structured `models`/`agents`, or remaining `usage` quota. If `quota_low` is true or `quota_warnings` is non-empty, delay non-essential agy work or stay on a Gemini model with remaining quota.
    - Note: if a chosen `model` ID already encodes a tier suffix (e.g. `gemini-4-hydrogen-high`), leave `effort` empty.
@@ -42,6 +42,7 @@ Operating rules:
    - You can pass `preset` ('quick', 'plan', 'code', 'deep') for sensible defaults; explicit `mode`/`effort`/`timeout_seconds` override the preset.
    - `preset="code"` and `preset="deep"` default to `mode="accept-edits"` (not `auto`).
    - When the task needs to run shell commands headlessly (tests, builds, linters), pass `skip_permissions=True` (keeping `use_sandbox=True`, the default): in headless print mode, `mode="accept-edits"` only auto-approves file edits and auto-denies shell commands.
+   - Keep targeted compile/unit checks inside `agy` so it can self-fix errors, but offload long full integration suites and CI pipelines to `run_host_command`. If a task adds new network dependencies (e.g. Cargo crates / Python packages), pre-fetch them on the host via `run_host_command` first (`cargo fetch`, `uv sync`) so `--sandbox` does not stall. Instruct `agy` to run verification commands synchronously in the foreground and avoid spawning detached/background commands that can leave the root agent idle-waiting.
    - When `model` is omitted, a Gemini model is selected from the Worker capabilities cache so third-party (Claude/GPT) quota is not used by default.
    - Do not set `disable_slash_commands=True` merely because the prompt contains `/` paths — that flag disables agy plan mode.
    - Tasks in different `cwd`s run in parallel; tasks in the same `cwd` serialize automatically.
@@ -326,7 +327,7 @@ def enqueue_task(
 ) -> dict[str, Any]:
     """Enqueue an AI coding task for the host-side `agy` CLI Worker (async SQLite queue; same cwd serializes, different cwds run in parallel).
     Rules (Gemini-first): handle reading, planning, and normal local file edits yourself first (0 agy tokens). For deterministic host commands (pytest/.venv/Python/builds/git commit/push/gh), call `run_host_command` instead (0 agy tokens, 1-5s). Call `enqueue_task` only for autonomous multi-turn refactors, cross-repo parallel coding, or independent cross-checking.
-    Pass skip_permissions=True (keep use_sandbox=True) whenever agy must run shell/test commands, and batch verification into a single command. Always reuse the previous conversation_id for follow-ups in the same repo to avoid the ~25k-token cold-start cost.
+    Pass skip_permissions=True (keep use_sandbox=True) whenever agy must run shell/test commands, and batch verification into a single foreground command (keep targeted compile/unit checks inside agy for self-fixing; offload long full integration suites and CI to `run_host_command`). Pre-fetch new network dependencies on the host via `run_host_command` before enqueueing so `--sandbox` does not stall, and instruct agy not to leave background commands running. Always reuse the previous conversation_id for follow-ups in the same repo to avoid the ~25k-token cold-start cost.
     """
     effective_model = model.strip() if model and model.strip() else (_select_default_gemini_model() or "")
     effective_mode, effective_effort, effective_timeout = _resolve_preset(
@@ -398,13 +399,13 @@ def enqueue_task(
 async def run_host_command(
     command: Annotated[str, Field(description="Single shell command line to execute directly on the host via /bin/bash -lc (e.g. '.venv/bin/pytest -q' or 'git push').")],
     cwd: Annotated[str, Field(description="Absolute path to the target working directory (shares same-cwd mutex with agy tasks unless read_only=True).")],
-    timeout_seconds: Annotated[int, Field(description="Per-command timeout in seconds (default 120).")] = 120,
+    timeout_seconds: Annotated[int, Field(description="Per-command timeout in seconds (default 120; set explicitly e.g. 600-900 for long batch scripts).")] = 120,
     wait_seconds: Annotated[int, Field(description="Async wait up to N seconds (0..30, default 12) to return finished output in one call.")] = 12,
     read_only: Annotated[bool, Field(description="Set True for read-only inspection/diagnostic commands (e.g. git status, ps, ls, cat) to bypass same-cwd serialization behind a running agy task.")] = False,
 ) -> dict[str, Any]:
     """Run a deterministic shell command directly on the host Worker WITHOUT invoking the agy LLM (0 agy tokens, 1-5s).
     Prefer this over `enqueue_task` for running tests (.venv/pytest/unittest), builds, linters, git commit/push, or gh CLI.
-    Inherits host PATH, ~/.gitconfig, SSH/Keychain, and shares per-cwd serialization and live logs with agy tasks (set `read_only=True` for non-mutating diagnostics to avoid waiting behind an active agy run in the same cwd).
+    Inherits host PATH, ~/.gitconfig, SSH/Keychain, and shares per-cwd serialization and live logs with agy tasks (set `read_only=True` for non-mutating diagnostics to avoid waiting behind an active agy run in the same cwd). For long mutating/batch scripts, pass an explicit `timeout_seconds` (e.g. 600-900); for CI waits, prefer a bounded polling loop over an unbounded `--watch`.
     """
     result = db.enqueue_task(
         prompt=command,

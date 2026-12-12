@@ -46,8 +46,13 @@ The point of `agy-bus` is to spend **your** Gemini Task quota on thinking and ag
 Never send vague 1-line prompts like `"fix the bug"`. Every `enqueue_task(prompt=...)` should include:
 1. **Goal**: Exact behavior or artifact expected.
 2. **Scope**: Target files/modules to inspect or modify, and what NOT to touch.
-3. **Constraints**: Style, backward compatibility, zero new dependencies, etc.
-4. **Verification**: Exact test/build command `agy` must run before finishing (e.g., `pytest -q`, `npm test`, `go test ./...`).
+3. **Constraints**: Style, backward compatibility, zero new dependencies, etc. If new network dependencies are needed (e.g. Cargo crates or Python packages), pre-fetch them on the host via `run_host_command` (`cargo fetch`, `uv sync`) first so `--sandbox` does not stall.
+4. **Verification**: Exact targeted compile/unit-test command `agy` must run **synchronously in the foreground** before finishing (e.g., `pytest -q tests/test_foo.py`, `cargo check && cargo test --lib foo`). Keep targeted checks inside `agy` so it can self-fix issues, offload long full integration suites and CI pipelines to L2 `run_host_command`, and instruct `agy` not to spawn detached background commands (which can leave the root agent idle-waiting).
+
+### L2 `run_host_command` Guardrails
+- Use `read_only=True` for non-mutating inspection/diagnostic commands so they bypass same-`cwd` serialization.
+- For long-running mutating/batch scripts (e.g. media/build pipelines), pass an explicit `timeout_seconds` (e.g., `600–900`) and ensure resumability rather than cutting timeouts aggressively.
+- For CI checks, prefer a bounded polling loop over an unbounded `gh pr checks --watch` that can hit the default 120s timeout or block the same `cwd` queue.
 
 ## 4. Preset & Parameter Selection Guide
 

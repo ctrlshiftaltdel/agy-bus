@@ -66,7 +66,7 @@
 | 对比维度 | 在 Local MCP 内直接调用 `agy` | `agy-bus`（异步总线 + 宿主机 Worker） |
 | :--- | :--- | :--- |
 | **沙箱与鉴权** | 受限于 MCP 沙箱（缺少完整 `PATH`、SSH、钥匙串与 `agy` 登录态） | Worker 原生运行在宿主机，完整继承 Git、SSH 与 `agy` 凭据 |
-| **上下文膨胀** | 终端海量日志与 Diff 直接灌入对话，迅速撑爆上下文窗口 | **传引用不传全文**：仅返回 `<= 1500` 字摘要、`conversation_id` 与 `log_path` |
+| **上下文膨胀** | 终端海量日志与 Diff 直接灌入对话，迅速撑爆上下文窗口 | **传引用不传全文**：仅返回 `<= 4000` 字摘要、`conversation_id` 与 `log_path` |
 | **并发与安全** | 串行效率低，或并发修改同一仓库导致 Git 冲突 | **同 `cwd` 原子互斥**（`BEGIN IMMEDIATE`）保证安全，不同仓库自动并发 |
 | **长任务与实时可控** | Stdio MCP 调用容易超时、黑盒等待且无法终止运行中任务 | 实时流式日志 + 异步非阻塞 `wait_seconds` + 运行中任务随时可 `cancel_task` + 完成后自动附带 `git_diff_stat` |
 | **模型与 Agent 探测** | 客户端只能盲猜 `--model` / `--agent` 参数，或在沙箱中探测失败 | Worker 周期性探测本机 `agy` 元数据，通过 `get_agy_capabilities()` 暴露结构化 `models` / `agents` / `usage` |
