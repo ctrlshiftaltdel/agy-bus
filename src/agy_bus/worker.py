@@ -102,6 +102,7 @@ DEFAULT_MAX_WORKERS = 3
 DEFAULT_MAX_SHELL_WORKERS = 5
 DEFAULT_TASK_TIMEOUT = 1800
 DEFAULT_IDLE_TIMEOUT = 600
+DEFAULT_ROOT_IDLE_TIMEOUT = 75
 DEFAULT_STARTUP_RETRY_MAX = 2
 DEFAULT_STARTUP_RETRY_DELAY = 3.0
 DEFAULT_CAPABILITIES_INTERVAL = 600.0
@@ -130,6 +131,7 @@ class WorkerConfig:
     max_shell_workers: int = DEFAULT_MAX_SHELL_WORKERS
     task_timeout: int = DEFAULT_TASK_TIMEOUT
     idle_timeout: int = DEFAULT_IDLE_TIMEOUT
+    root_idle_timeout: int = DEFAULT_ROOT_IDLE_TIMEOUT
     startup_retry_max: int = DEFAULT_STARTUP_RETRY_MAX
     startup_retry_delay: float = DEFAULT_STARTUP_RETRY_DELAY
     notify: bool = True
@@ -154,6 +156,10 @@ class WorkerConfig:
             ),
             task_timeout=max(1, int(os.environ.get("AGY_TASK_TIMEOUT", str(DEFAULT_TASK_TIMEOUT)))),
             idle_timeout=max(0, int(os.environ.get("AGY_IDLE_TIMEOUT", str(DEFAULT_IDLE_TIMEOUT)))),
+            root_idle_timeout=max(
+                0,
+                int(os.environ.get("AGY_ROOT_IDLE_TIMEOUT", str(DEFAULT_ROOT_IDLE_TIMEOUT))),
+            ),
             startup_retry_max=max(0, int(os.environ.get("AGY_STARTUP_RETRY_MAX", str(DEFAULT_STARTUP_RETRY_MAX)))),
             startup_retry_delay=max(
                 0.0,
@@ -277,6 +283,23 @@ def is_quota_exhausted_error(stdout: str, stderr: str) -> bool:
         token in combined
         for token in ("resource_exhausted", "code 429", "\"error_code\":429", "\"error_code\": 429", "quota reached")
     )
+
+
+def is_root_agent_idle_line(line: str) -> bool:
+    """Return True when stderr reports that the root agy agent is idle waiting on background tasks."""
+    return "root agent idle; waiting for" in line.lower()
+
+
+def _is_progress_stream_line(line: str) -> bool:
+    """Return True when a stdout stream-json line represents new agent progress."""
+    line_s = line.strip()
+    if not line_s.startswith("{"):
+        return False
+    try:
+        obj = json.loads(line_s)
+    except json.JSONDecodeError:
+        return False
+    return isinstance(obj, dict) and obj.get("event") in ("step_update", "result")
 
 
 def is_transient_startup_error(stdout: str, stderr: str) -> bool:
@@ -576,6 +599,18 @@ def build_agy_command(
         cmd.append("--remote-agent")
     if task.get("skip_permissions") and allow_skip_permissions:
         cmd.append("--dangerously-skip-permissions")
+    for raw_arg in task.get("extra_args") or ():
+        arg = str(raw_arg).strip()
+        if not arg:
+            continue
+        if arg == "--dangerously-skip-permissions" and not allow_skip_permissions:
+            raise PermissionError(
+                "Task requested --dangerously-skip-permissions via extra_args, "
+                "which is disabled on the Worker (AGY_ALLOW_SKIP_PERMISSIONS=0)."
+            )
+        if arg == "--disable-slash-commands" and task["mode"] == "plan":
+            continue
+        cmd.append(arg)
     return cmd
 
 
@@ -630,6 +665,7 @@ def collect_agy_capabilities(config: WorkerConfig, started_at: str) -> dict[str,
         "max_workers": config.max_workers,
         "max_shell_workers": config.max_shell_workers,
         "default_task_timeout": config.task_timeout,
+        "root_idle_timeout": config.root_idle_timeout,
         "allow_skip_permissions": config.allow_skip_permissions,
         "allow_host_commands": config.allow_host_commands,
         "models": parse_models_output(models_out),
@@ -785,8 +821,7 @@ def send_notification(title: str, message: str) -> None:
         logger.debug("Desktop notification skipped/failed: %s", exc)
 
 
-# Backward-compatible alias
-send_macos_notification = send_notification
+
 
 
 class AgyBusWorker:
@@ -963,9 +998,11 @@ class AgyBusWorker:
             else:
                 max_attempts = 1 if is_shell else 1 + max(0, self.config.startup_retry_max)
                 effective_idle_timeout = self.config.idle_timeout
+                effective_root_idle_timeout = self.config.root_idle_timeout
                 cancelled_by_user = False
                 timed_out = False
                 idle_timed_out = False
+                root_idle_timed_out = False
                 proc_rc: int | None = None
                 stdout = ""
                 stderr = ""
@@ -976,7 +1013,10 @@ class AgyBusWorker:
                     cancelled_by_user = False
                     timed_out = False
                     idle_timed_out = False
+                    root_idle_timed_out = False
+                    state_lock = threading.Lock()
                     last_output_mono = time.monotonic()
+                    root_idle_since_mono: float | None = None
 
                     proc = subprocess.Popen(
                         cmd,
@@ -992,12 +1032,20 @@ class AgyBusWorker:
                     db.set_task_pid(task_id, proc.pid, bus_dir=self.config.bus_dir)
 
                     def _pump(pipe: IO[str] | None, target: list[str], prefix: str) -> None:
-                        nonlocal last_output_mono
+                        nonlocal last_output_mono, root_idle_since_mono
                         if pipe is None:
                             return
                         try:
                             for line in pipe:
-                                last_output_mono = time.monotonic()
+                                now_p = time.monotonic()
+                                with state_lock:
+                                    last_output_mono = now_p
+                                    if not is_shell:
+                                        if prefix and is_root_agent_idle_line(line):
+                                            if root_idle_since_mono is None:
+                                                root_idle_since_mono = now_p
+                                        elif not prefix and _is_progress_stream_line(line):
+                                            root_idle_since_mono = None
                                 target.append(line)
                                 if prefix:
                                     _append_log(f"{prefix}{line}")
@@ -1021,11 +1069,31 @@ class AgyBusWorker:
                             _terminate_process_tree(proc)
                             break
                         now_mono = time.monotonic()
+                        with state_lock:
+                            cur_last_out = last_output_mono
+                            cur_root_idle_since = root_idle_since_mono
                         if now_mono - start_mono >= effective_timeout:
                             timed_out = True
                             _terminate_process_tree(proc)
                             break
-                        if effective_idle_timeout > 0 and (now_mono - last_output_mono) >= effective_idle_timeout:
+                        if (
+                            not is_shell
+                            and effective_root_idle_timeout > 0
+                            and cur_root_idle_since is not None
+                            and (now_mono - cur_root_idle_since) >= effective_root_idle_timeout
+                        ):
+                            root_idle_timed_out = True
+                            logger.warning(
+                                "Root agent idle guard triggered on %s after %ds waiting on background task(s); terminating process group",
+                                task_id,
+                                effective_root_idle_timeout,
+                            )
+                            _append_log(
+                                f"\n[root-idle-guard] root agent stayed idle waiting for background task(s) for {effective_root_idle_timeout}s; terminating process group...\n"
+                            )
+                            _terminate_process_tree(proc)
+                            break
+                        if effective_idle_timeout > 0 and (now_mono - cur_last_out) >= effective_idle_timeout:
                             idle_timed_out = True
                             _terminate_process_tree(proc)
                             break
@@ -1051,6 +1119,7 @@ class AgyBusWorker:
                         and not cancelled_by_user
                         and not timed_out
                         and not idle_timed_out
+                        and not root_idle_timed_out
                         and proc_rc != 0
                         and attempt + 1 < max_attempts
                     ):
@@ -1115,18 +1184,35 @@ class AgyBusWorker:
                         note = "Task cancelled by user while running."
                         conv_id, partial = parse_agy_output(stdout, stderr)
                         summary = truncate_summary(f"{note}\n{partial}" if partial and partial != "(no output)" else note)
+                        if task.get("mode") != "plan":
+                            git_diff_stat = collect_git_diff_stat(cwd, start_head=start_git_head)
+                    elif root_idle_timed_out:
+                        status = "failed"
+                        exit_code = 124
+                        note = (
+                            f"Root agent stayed idle waiting for background task(s) for {effective_root_idle_timeout}s; "
+                            "terminated cleanly to prevent hang. Inspect git_diff_stat and run verification via run_host_command."
+                        )
+                        conv_id, partial = parse_agy_output(stdout, stderr)
+                        summary = truncate_summary(f"{note}\n{partial}" if partial and partial != "(no output)" else note)
+                        if task.get("mode") != "plan":
+                            git_diff_stat = collect_git_diff_stat(cwd, start_head=start_git_head)
                     elif timed_out:
                         status = "failed"
                         exit_code = 124
                         note = f"Task timed out after {effective_timeout}s."
                         conv_id, partial = parse_agy_output(stdout, stderr)
                         summary = truncate_summary(f"{note}\n{partial}" if partial and partial != "(no output)" else note)
+                        if task.get("mode") != "plan":
+                            git_diff_stat = collect_git_diff_stat(cwd, start_head=start_git_head)
                     elif idle_timed_out:
                         status = "failed"
                         exit_code = 124
                         note = f"Task stalled with no output for {effective_idle_timeout}s."
                         conv_id, partial = parse_agy_output(stdout, stderr)
                         summary = truncate_summary(f"{note}\n{partial}" if partial and partial != "(no output)" else note)
+                        if task.get("mode") != "plan":
+                            git_diff_stat = collect_git_diff_stat(cwd, start_head=start_git_head)
                     else:
                         exit_code = proc_rc
                         if exit_code == 0:

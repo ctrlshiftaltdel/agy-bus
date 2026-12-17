@@ -115,39 +115,31 @@ curl -fsSL https://raw.githubusercontent.com/ctrlshiftaltdel/agy-bus/main/instal
 
 | 类型 | 名称 | 说明 |
 | :--- | :--- | :--- |
-| Tool | `run_host_command(command, cwd, timeout_seconds=120, wait_seconds=12)` | 直接在宿主机 Worker 运行确定性 shell 命令（**0 `agy` token**、1–5 秒返回，适合 `pytest`、构建、`git commit/push`、`gh`） |
-| Tool | `enqueue_task(...)` | 支持 `preset`（`quick` / `plan` / `code` / `deep`）与完整 `agy` CLI 参数，将 AI 编码/重构任务入队交给后台 `agy` Worker |
-| Tool | `get_task_status(task_id, include_log_tail=False, tail_lines=40, wait_seconds=0)` | 异步非阻塞等待（`0..15s`），返回 `status`、`elapsed_seconds`、`exit_code`、`summary`、`git_diff_stat`、`token_usage`、`denied_actions`、`conversation_id` 与实时流式 `log_tail` |
+| Tool | `run_host_command(command, cwd, timeout_seconds=120, wait_seconds=12, read_only=False)` | 直接在宿主机 Worker 运行确定性 shell 命令（**0 `agy` token**、1–5 秒返回；自动识别 `git status/log/diff`、`gh pr checks`、`ls`、`cat`、`rg` 等安全只读命令并绕过同 `cwd` 串行锁） |
+| Tool | `enqueue_task(...)` | 精简 8+1 参数接口（`prompt`、`cwd`、`mode`、`model`、`conversation_id`、`timeout_seconds`、`skip_permissions`、`use_sandbox`，外加 `extra_args` 透传逃生口），将 AI 编码/重构任务入队交给后台 `agy` Worker |
+| Tool | `get_task_status(task_id, include_log_tail=False, tail_lines=40, wait_seconds=0)` | 异步非阻塞等待（`0..30s`），返回 `status`、`elapsed_seconds`、`exit_code`、`summary`、`git_diff_stat`、`token_usage`、`denied_actions`、`conversation_id` 与实时流式 `log_tail` |
 | Tool | `list_tasks(limit=10, status="")` | 列出最近任务（`1..200`）、耗时与 prompt 预览；支持按状态过滤 |
-| Tool | `cancel_task(task_id)` | 取消 `pending` 任务，或优雅终止正在 `running` 的任务进程树 |
-| Tool | `get_agy_capabilities()` | 返回 Worker 心跳存活状态、结构化 `models` / `agents` / `usage` 配额缓存，以及额度偏低时的 `quota_low` / `quota_warnings` |
+| Tool | `cancel_task(task_id)` | 取消 `pending` 任务，或优雅终止正在 `running` 的任务进程树（并保留 `git_diff_stat`） |
+| Tool | `get_agy_capabilities()` | 返回 Worker 心跳存活状态、结构化 `models` / `agents` / `usage` 配额缓存、`root_idle_timeout`，以及额度偏低时的 `quota_low` / `quota_warnings` |
 | Resource | `agy://capabilities` | 只读 JSON 资源，返回与 `get_agy_capabilities()` 相同的 Worker 存活状态与 `agy` 能力缓存 |
 
-### `enqueue_task` → `agy` CLI 参数完整映射（全部 17 项）
+### `enqueue_task` → `agy` CLI 参数映射（8 核心 + `extra_args`）
 
 | # | MCP 参数 | 对应 `agy` 选项 | 默认值 / 可选值 | 说明 |
 | :-: | :--- | :--- | :--- | :--- |
 | 1 | `prompt` | `-p <prompt>` | **必填** | 给 `agy` 的自包含完整指令（含目标、范围、约束与验收命令） |
 | 2 | `cwd` | 子进程工作目录 | **必填** | 目标仓库绝对路径（同目录自动串行互斥，不同目录并发执行） |
 | 3 | `mode` | `--mode <mode>` | `"accept-edits"`（`accept-edits` \| `auto` \| `plan`） | 执行权限模式（只读规划/代码审计推荐使用 `plan`） |
-| 4 | `use_sandbox` | `--sandbox` | `True` | 为 `True` 时附加 `--sandbox` 终端限制 |
+| 4 | `model` | `--model <name>` | `""`（默认从 Worker 能力缓存中选择 Gemini 模型） | 指定模型名称（建议先通过 `get_agy_capabilities` 查询可用列表）。未指定时，agy-bus 会选择 Gemini 模型，避免默认占用第三方 Claude/GPT 额度。 |
 | 5 | `conversation_id` | `--conversation <id>` | `""` | 传入既有会话 ID 续接上下文 |
-| 6 | `continue_latest` | `--continue` | `False` | 续接 `cwd` 下最近一次会话（与 `conversation_id` 互斥） |
-| 7 | `model` | `--model <name>` | `""`（默认从 Worker 能力缓存中选择 Gemini 模型） | 指定模型名称（建议先通过 `get_agy_capabilities` 查询可用列表）。未指定时，agy-bus 会选择 Gemini 模型，避免默认占用第三方 Claude/GPT 额度。 |
-| 8 | `effort` | `--effort <tier>` | `""`（`low` \| `medium` \| `high` \| `xhigh` \| `max`） | 指定推理强度 |
-| 9 | `agent` | `--agent <name>` | `""` | 指定 `agy` Agent 名称 |
-| 10 | `add_dirs` | `--add-dir <dir>` | `[]` | 附加到工作区的额外目录列表（自动展开为可重复 `--add-dir`） |
-| 11 | `json_schema` | `--json-schema <schema>` | `""` | 内联 JSON Schema 字符串或路径，用于要求结构化 JSON 输出 |
-| 12 | `timeout_seconds` | `--print-timeout <N>s` | `0`（默认沿用 `AGY_TASK_TIMEOUT`） | 单任务超时时间（秒），同时控制子进程超时 |
-| 13 | `disable_slash_commands` | `--disable-slash-commands` | `False` | 禁止在 print 模式下展开 `/` 斜杠命令或 Skill。**当 `mode` 为 `plan` 时会被忽略**（agy 的 plan 模式依赖斜杠命令展开）。不要仅仅因为 prompt 里包含 `/` 路径就打开此开关。 |
-| 14 | `settings` | `--settings <json_or_path>` | `""` | 仅本次会话生效的临时配置 JSON 对象或文件路径 |
-| 15 | `project` | `--project <id_or_name>` | `""` | 指定 Antigravity Project ID 或名称 |
-| 16 | `remote_agent` | `--remote-agent` | `False` | 在远端 Agent 上运行会话 |
-| 17 | `skip_permissions` | `--dangerously-skip-permissions` | `False` | Worker 默认放行（如需禁用，在 Worker 环境变量中设为 `AGY_ALLOW_SKIP_PERMISSIONS=0`） |
+| 6 | `timeout_seconds` | `--print-timeout <N>s` | `0`（默认沿用 `AGY_TASK_TIMEOUT`） | 单任务超时时间（秒），同时控制子进程超时 |
+| 7 | `skip_permissions` | `--dangerously-skip-permissions` | `False` | Worker 默认放行（如需禁用，在 Worker 环境变量中设为 `AGY_ALLOW_SKIP_PERMISSIONS=0`） |
+| 8 | `use_sandbox` | `--sandbox` | `True` | 为 `True` 时附加 `--sandbox` 终端限制 |
+| 9 | `extra_args` | 原样追加 | `[]`（`list[str]`） | 低频 `agy` CLI 参数逃生口（如 `["--agent", "coder"]`、`["--add-dir", "/path"]`、`["--json-schema", "..."]`、`["--effort", "high"]`）。仍受 `AGY_ALLOW_SKIP_PERMISSIONS` 与 `plan` 模式安全校验约束。 |
 
-> **什么时候不要把任务交给 `agy-bus`：** 列目录、阅读 README、简短问答应由 Gemini 桌面客户端的 Task 对话直接完成，不要派给 `agy`（这类轻量任务也可能消耗数万 agy token）。`preset="code"` 与 `preset="deep"` 的默认 `mode` 是 `"accept-edits"`（不是 `"auto"`）。若 `get_agy_capabilities()` 返回 `quota_low`，应暂缓非必要的 agy 任务。
+> **什么时候不要把任务交给 `agy-bus`：** 列目录、阅读 README、简短问答应由 Gemini 桌面客户端的 Task 对话直接完成，不要派给 `agy`（这类轻量任务也可能消耗数万 agy token）。若 `get_agy_capabilities()` 返回 `quota_low`，应暂缓非必要的 agy 任务。
 
-> **返回结构变更：** MCP 返回会省略空字段（`None`、`""`、`[]`、`False`）以节省 token，数值 `0`（如 `exit_code`）会保留。调用方请用 `.get("effort")` 而非 `["effort"]`——这对直接按 key 取值的调用方是破坏性变更。
+> **返回结构说明：** MCP 返回会省略空字段（`None`、`""`、`[]`、`False`）以节省 token，数值 `0`（如 `exit_code`）会保留。调用方请使用 `.get(...)` 而非直接按 key 索引。
 
 ## CLI 诊断工具与环境变量
 
@@ -170,9 +162,12 @@ agy-bus mcp                 # 直接运行 stdio MCP Server
 | :--- | :--- | :--- |
 | `AGY_BUS_DIR` | `<项目目录>/.agy_bus` | 存放 `bus.db`、`capabilities.json` 与 `logs/` 的目录 |
 | `AGY_BIN` | 自动探测 | `agy` 可执行文件路径（自动搜索 `PATH` 及 `/opt/homebrew/bin`、`/usr/local/bin`、`~/.local/bin`） |
-| `AGY_POLL_INTERVAL` | `1.5` | 队列轮询间隔（秒） |
-| `AGY_MAX_WORKERS` | `2` | 跨不同 `cwd` 的最大并发执行线程数 |
+| `AGY_POLL_INTERVAL` | `0.2` | 队列轮询间隔（秒） |
+| `AGY_MAX_WORKERS` | `3` | 跨不同 `cwd` 的最大并发 `agy` 执行线程数 |
+| `AGY_MAX_SHELL_WORKERS` | `5` | 跨不同 `cwd` 的最大并发 `run_host_command` shell 执行线程数（与 `agy` 池隔离） |
 | `AGY_TASK_TIMEOUT` | `1800` | 单任务默认超时时间（秒） |
+| `AGY_IDLE_TIMEOUT` | `300` | 无任何 stdout/stderr 输出的静默超时（秒，`0` 关闭） |
+| `AGY_ROOT_IDLE_TIMEOUT` | `75` | `agy` 陷入 `root agent idle; waiting for ...` 时的专用短超时保护（秒，`0` 关闭） |
 | `AGY_NOTIFY` | `1` | 任务完成后发送 macOS 桌面通知（默认开启，`0` 关闭） |
 | `AGY_ALLOW_SKIP_PERMISSIONS` | `1` | 允许任务传入 `skip_permissions=True`（默认开启，设为 `0` 可禁用） |
 | `AGY_ALLOW_HOST_COMMANDS` | `1` | 允许通过 `run_host_command` 在宿主机直跑 shell 命令（默认开启，设为 `0` 可禁用） |

@@ -115,39 +115,31 @@ Open **Gemini Desktop App → Task Mode → Connected Apps → Local MCP**, past
 
 | Type | Name | Description |
 | :--- | :--- | :--- |
-| Tool | `run_host_command(command, cwd, timeout_seconds=120, wait_seconds=12)` | Runs a deterministic shell command directly on the host Worker (`0` `agy` tokens, 1–5s; ideal for `pytest`, builds, `git commit/push`, `gh`) |
-| Tool | `enqueue_task(...)` | Supports `preset` (`quick` / `plan` / `code` / `deep`) plus all `agy` CLI options; enqueues an AI coding task for the background `agy` Worker |
-| Tool | `get_task_status(task_id, include_log_tail=False, tail_lines=40, wait_seconds=0)` | Async non-blocking wait (`0..15s`); returns `status`, `elapsed_seconds`, `exit_code`, `summary`, `git_diff_stat`, `token_usage`, `denied_actions`, `conversation_id`, and live `log_tail` |
+| Tool | `run_host_command(command, cwd, timeout_seconds=120, wait_seconds=12, read_only=False)` | Runs a deterministic shell command directly on the host Worker (`0` `agy` tokens, 1–5s; auto-detects safe read-only commands such as `git status/log/diff`, `gh pr checks`, `ls`, `cat`, `rg` to bypass same-`cwd` serialization) |
+| Tool | `enqueue_task(...)` | Slim 8+1 parameter interface (`prompt`, `cwd`, `mode`, `model`, `conversation_id`, `timeout_seconds`, `skip_permissions`, `use_sandbox`, plus `extra_args` escape hatch) for dispatching AI coding tasks to the background `agy` Worker |
+| Tool | `get_task_status(task_id, include_log_tail=False, tail_lines=40, wait_seconds=0)` | Async non-blocking wait (`0..30s`); returns `status`, `elapsed_seconds`, `exit_code`, `summary`, `git_diff_stat`, `token_usage`, `denied_actions`, `conversation_id`, and live `log_tail` |
 | Tool | `list_tasks(limit=10, status="")` | Lists recent tasks (`1..200`) with elapsed duration and truncated prompt previews |
-| Tool | `cancel_task(task_id)` | Cancels `pending` tasks immediately or gracefully terminates `running` process trees |
-| Tool | `get_agy_capabilities()` | Reports Worker heartbeat liveness, structured `models` / `agents` / `usage` quota cache, and `quota_low` / `quota_warnings` when remaining quota is at or below 20% |
+| Tool | `cancel_task(task_id)` | Cancels `pending` tasks immediately or gracefully terminates `running` process trees (preserving `git_diff_stat`) |
+| Tool | `get_agy_capabilities()` | Reports Worker heartbeat liveness, structured `models` / `agents` / `usage` quota cache, `root_idle_timeout`, and `quota_low` / `quota_warnings` when remaining quota is at or below 20% |
 | Resource | `agy://capabilities` | Read-only JSON resource mirroring `get_agy_capabilities()` |
 
-### `enqueue_task` → `agy` CLI Parameter Mapping (All 17 Parameters)
+### `enqueue_task` → `agy` CLI Parameter Mapping (8 Core + `extra_args`)
 
 | # | MCP Parameter | `agy` CLI Flag | Default / Values | Description |
 | :-: | :--- | :--- | :--- | :--- |
 | 1 | `prompt` | `-p <prompt>` | **Required** | Complete self-contained instruction (goal, scope, constraints, verification command) |
 | 2 | `cwd` | Subprocess `cwd` | **Required** | Absolute path to target repo (same `cwd` serializes; different `cwd`s run in parallel) |
 | 3 | `mode` | `--mode <mode>` | `"accept-edits"` (`accept-edits` \| `auto` \| `plan`) | Execution permission mode (`plan` for read-only audits) |
-| 4 | `use_sandbox` | `--sandbox` | `True` | Appends `--sandbox` terminal restriction when `True` |
+| 4 | `model` | `--model <name>` | `""` (defaults to a Gemini model from the Worker capabilities cache) | Override model name (check `get_agy_capabilities` first). When omitted, agy-bus selects a Gemini model so third-party Claude/GPT quota is not used by default. |
 | 5 | `conversation_id` | `--conversation <id>` | `""` | Resume an existing conversation returned by a previous task |
-| 6 | `continue_latest` | `--continue` | `False` | Continue the most recent conversation in `cwd` (mutually exclusive with `conversation_id`) |
-| 7 | `model` | `--model <name>` | `""` (defaults to a Gemini model from the Worker capabilities cache) | Override model name (check `get_agy_capabilities` first). When omitted, agy-bus selects a Gemini model so third-party Claude/GPT quota is not used by default. |
-| 8 | `effort` | `--effort <tier>` | `""` (`low` \| `medium` \| `high` \| `xhigh` \| `max`) | Reasoning effort tier |
-| 9 | `agent` | `--agent <name>` | `""` | Target `agy` Agent name |
-| 10 | `add_dirs` | `--add-dir <dir>` | `[]` | Extra workspace directory paths (expanded as repeatable `--add-dir` flags) |
-| 11 | `json_schema` | `--json-schema <schema>` | `""` | Inline JSON Schema string or file path for structured output |
-| 12 | `timeout_seconds` | `--print-timeout <N>s` | `0` (uses `AGY_TASK_TIMEOUT`) | Per-task timeout in seconds (also enforces subprocess timeout) |
-| 13 | `disable_slash_commands` | `--disable-slash-commands` | `False` | Prevents slash/skill expansion in print mode. **Ignored when `mode` is `plan`**, because agy implements plan mode via slash-command expansion. Do not enable this merely because the prompt contains `/` paths. |
-| 14 | `settings` | `--settings <json_or_path>` | `""` | Ephemeral session-only settings JSON object or file path |
-| 15 | `project` | `--project <id_or_name>` | `""` | Antigravity project ID or name |
-| 16 | `remote_agent` | `--remote-agent` | `False` | Runs the conversation on remote agents |
-| 17 | `skip_permissions` | `--dangerously-skip-permissions` | `False` | Allowed by default on the Worker (set `AGY_ALLOW_SKIP_PERMISSIONS=0` on the Worker to disable) |
+| 6 | `timeout_seconds` | `--print-timeout <N>s` | `0` (uses `AGY_TASK_TIMEOUT`) | Per-task timeout in seconds (also enforces subprocess timeout) |
+| 7 | `skip_permissions` | `--dangerously-skip-permissions` | `False` | Allowed by default on the Worker (set `AGY_ALLOW_SKIP_PERMISSIONS=0` on the Worker to disable) |
+| 8 | `use_sandbox` | `--sandbox` | `True` | Appends `--sandbox` terminal restriction when `True` |
+| 9 | `extra_args` | Appended verbatim | `[]` (`list[str]`) | Escape hatch for rarely used `agy` CLI flags (e.g. `["--agent", "coder"]`, `["--add-dir", "/path"]`, `["--json-schema", "..."]`, `["--effort", "high"]`). `--dangerously-skip-permissions` still honors `AGY_ALLOW_SKIP_PERMISSIONS`, and `--disable-slash-commands` is ignored in `plan` mode. |
 
-> **When not to use `agy-bus`:** directory listings, reading a README, and short Q&A should be handled in the Gemini Desktop Task chat itself — do not dispatch them to `agy` (those light tasks can burn tens of thousands of agy tokens). `preset="code"` and `preset="deep"` default to `mode="accept-edits"` (not `auto`). If `get_agy_capabilities()` reports `quota_low`, delay non-essential agy work.
+> **When not to use `agy-bus`:** directory listings, reading a README, and short Q&A should be handled in the Gemini Desktop Task chat itself — do not dispatch them to `agy` (those light tasks can burn tens of thousands of agy tokens). If `get_agy_capabilities()` reports `quota_low`, delay non-essential agy work.
 
-> **Response shape:** MCP responses omit empty fields (`None`, `""`, `[]`, `False`) to save tokens; numeric `0` (e.g. `exit_code`) is kept. Use `.get("effort")` rather than `["effort"]` — this is a breaking change for callers that indexed those keys directly.
+> **Response shape:** MCP responses omit empty fields (`None`, `""`, `[]`, `False`) to save tokens; numeric `0` (e.g. `exit_code`) is kept. Use `.get(...)` rather than direct key indexing.
 
 ## CLI Diagnostics & Environment Variables
 
@@ -170,9 +162,12 @@ agy-bus mcp                 # Run the stdio MCP server directly
 | :--- | :--- | :--- |
 | `AGY_BUS_DIR` | `<project_dir>/.agy_bus` | Directory storing `bus.db`, `capabilities.json`, and `logs/` |
 | `AGY_BIN` | Auto-detected | Path to `agy` executable (`PATH` and standard macOS paths: `/opt/homebrew/bin`, `/usr/local/bin`, `~/.local/bin`) |
-| `AGY_POLL_INTERVAL` | `1.5` | Queue polling interval in seconds |
-| `AGY_MAX_WORKERS` | `2` | Maximum concurrent `agy` subprocesses across distinct `cwd`s |
+| `AGY_POLL_INTERVAL` | `0.2` | Queue polling interval in seconds |
+| `AGY_MAX_WORKERS` | `3` | Maximum concurrent `agy` subprocesses across distinct `cwd`s |
+| `AGY_MAX_SHELL_WORKERS` | `5` | Maximum concurrent `run_host_command` shell workers (isolated from `agy` pool) |
 | `AGY_TASK_TIMEOUT` | `1800` | Default per-task timeout in seconds |
+| `AGY_IDLE_TIMEOUT` | `300` | Idle stall timeout (seconds without stdout/stderr output; `0` to disable) |
+| `AGY_ROOT_IDLE_TIMEOUT` | `75` | Short-timeout guard (seconds) when `agy` stalls in `root agent idle; waiting for ...` (`0` to disable) |
 | `AGY_NOTIFY` | `1` | macOS desktop notification on completion (`1` enabled; `0` to disable) |
 | `AGY_ALLOW_SKIP_PERMISSIONS` | `1` | Allows tasks to pass `skip_permissions=True` (`1` by default; set `0` to block) |
 | `AGY_ALLOW_HOST_COMMANDS` | `1` | Allows `run_host_command` direct shell execution on the Worker (`1` by default; set `0` to block) |

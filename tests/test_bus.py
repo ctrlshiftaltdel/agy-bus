@@ -441,6 +441,7 @@ def test_mcp_tools_direct_and_log_tail(tmp_path: Path, monkeypatch: pytest.Monke
         "project",
         "remote_agent",
         "skip_permissions",
+        "extra_args",
     ):
         assert omitted not in enq
 
@@ -467,6 +468,7 @@ def test_mcp_tools_direct_and_log_tail(tmp_path: Path, monkeypatch: pytest.Monke
         "timeout_seconds",
         "project",
         "remote_agent",
+        "extra_args",
         "started_at",
     ):
         assert omitted not in st_no_tail
@@ -528,20 +530,19 @@ def test_git_diff_stat_preset_and_structured_capabilities(
     subprocess.run(["git", "add", "app.py"], cwd=repo, check=True)
     subprocess.run(["git", "commit", "-q", "-m", "init"], cwd=repo, check=True)
 
-    # Test preset + model-with-tier suppression of redundant effort
     enq_plan = mcp_server.enqueue_task(
         prompt="fmt=json",
         cwd=str(repo),
-        preset="plan",
+        mode="plan",
         model="gemini-4-hydrogen-high",
     )
     assert enq_plan["mode"] == "plan"
-    assert "effort" not in enq_plan  # Suppressed because model already ends with -high
+    assert "effort" not in enq_plan
 
     enq_edit = mcp_server.enqueue_task(
         prompt="fmt=json touch_file=app.py",
         cwd=str(repo),
-        preset="code",
+        mode="accept-edits",
     )
     assert enq_edit["mode"] == "accept-edits"
 
@@ -694,7 +695,7 @@ def test_extended_agy_flags_capabilities_and_wait_seconds(
     mock_agy: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Verify full agy CLI flags, skip_permissions guard, capabilities cache, and wait_seconds."""
+    """Verify extra_args pass-through, legacy DB column compat, skip_permissions guard, capabilities, and wait_seconds."""
     from agy_bus.worker import build_agy_command
 
     bus_dir = tmp_path / "bus_ext"
@@ -707,8 +708,40 @@ def test_extended_agy_flags_capabilities_and_wait_seconds(
     schema_str = json.dumps({"type": "object", "properties": {"ok": {"type": "boolean"}}})
     settings_str = json.dumps({"agentMode": "auto"})
 
+    # 1. Slim MCP enqueue_task API with extra_args escape hatch
     enq = mcp_server.enqueue_task(
         prompt="fmt=json sleep=0.2",
+        cwd=str(repo),
+        mode="auto",
+        use_sandbox=False,
+        model="gemini-2.5-pro",
+        timeout_seconds=120,
+        skip_permissions=True,
+        extra_args=["--agent", "coder", "--add-dir", str(extra), "--project", "proj-alpha"],
+    )
+    task = db.get_task(enq["task_id"], bus_dir=bus_dir)
+    assert task is not None
+
+    monkeypatch.delenv("AGY_ALLOW_SKIP_PERMISSIONS", raising=False)
+    assert WorkerConfig.from_env().allow_skip_permissions is True
+    monkeypatch.setenv("AGY_ALLOW_SKIP_PERMISSIONS", "0")
+    assert WorkerConfig.from_env().allow_skip_permissions is False
+
+    with pytest.raises(PermissionError, match="AGY_ALLOW_SKIP_PERMISSIONS"):
+        build_agy_command(task, str(mock_agy), allow_skip_permissions=False)
+
+    cmd = build_agy_command(task, str(mock_agy), allow_skip_permissions=True)
+    assert "--model" in cmd and "gemini-2.5-pro" in cmd
+    assert "--agent" in cmd and "coder" in cmd
+    assert "--add-dir" in cmd and str(extra) in cmd
+    assert "--sandbox" not in cmd
+    assert "--print-timeout" in cmd and "120s" in cmd
+    assert "--project" in cmd and "proj-alpha" in cmd
+    assert "--dangerously-skip-permissions" in cmd
+
+    # 2. Legacy DB columns remain 100% backward-compatible in db.enqueue_task & build_agy_command
+    legacy_task = db.enqueue_task(
+        prompt="fmt=json",
         cwd=str(repo),
         mode="auto",
         use_sandbox=False,
@@ -724,32 +757,18 @@ def test_extended_agy_flags_capabilities_and_wait_seconds(
         project="proj-alpha",
         remote_agent=True,
         skip_permissions=True,
+        bus_dir=bus_dir,
     )
-    task = db.get_task(enq["task_id"], bus_dir=bus_dir)
-    assert task is not None
-
-    monkeypatch.delenv("AGY_ALLOW_SKIP_PERMISSIONS", raising=False)
-    assert WorkerConfig.from_env().allow_skip_permissions is True
-    monkeypatch.setenv("AGY_ALLOW_SKIP_PERMISSIONS", "0")
-    assert WorkerConfig.from_env().allow_skip_permissions is False
-
-    with pytest.raises(PermissionError, match="AGY_ALLOW_SKIP_PERMISSIONS"):
-        build_agy_command(task, str(mock_agy), allow_skip_permissions=False)
-
-    cmd = build_agy_command(task, str(mock_agy), allow_skip_permissions=True)
-    assert "--model" in cmd and "gemini-2.5-pro" in cmd
-    assert "--effort" in cmd and "high" in cmd
-    assert "--agent" in cmd and "coder" in cmd
-    assert "--add-dir" in cmd and str(extra.resolve()) in cmd
-    assert "--sandbox" not in cmd
-    assert "--continue" in cmd
-    assert "--json-schema" in cmd and schema_str in cmd
-    assert "--print-timeout" in cmd and "120s" in cmd
-    assert "--disable-slash-commands" in cmd
-    assert "--settings" in cmd and settings_str in cmd
-    assert "--project" in cmd and "proj-alpha" in cmd
-    assert "--remote-agent" in cmd
-    assert "--dangerously-skip-permissions" in cmd
+    legacy_row = db.get_task(legacy_task["task_id"], bus_dir=bus_dir)
+    assert legacy_row is not None
+    legacy_cmd = build_agy_command(legacy_row, str(mock_agy), allow_skip_permissions=True)
+    assert "--effort" in legacy_cmd and "high" in legacy_cmd
+    assert "--continue" in legacy_cmd
+    assert "--json-schema" in legacy_cmd and schema_str in legacy_cmd
+    assert "--disable-slash-commands" in legacy_cmd
+    assert "--settings" in legacy_cmd and settings_str in legacy_cmd
+    assert "--remote-agent" in legacy_cmd
+    db.cancel_task(legacy_task["task_id"], bus_dir=bus_dir)
 
     with pytest.raises(ValueError, match="mutually exclusive"):
         db.enqueue_task(
@@ -779,11 +798,7 @@ def test_extended_agy_flags_capabilities_and_wait_seconds(
         assert st["exit_code"] == 0
         assert st["elapsed_seconds"] is not None
         assert st["model"] == "gemini-2.5-pro"
-        assert st["effort"] == "high"
-        assert st["agent"] == "coder"
-        assert st["continue_latest"] is True
-        assert st["project"] == "proj-alpha"
-        assert st["remote_agent"] is True
+        assert st["extra_args"] == ["--agent", "coder", "--add-dir", str(extra), "--project", "proj-alpha"]
         assert st["conversation_id"] and f'conversation_id="{st["conversation_id"]}"' in st["hint"]
 
         listed_done = mcp_server.list_tasks(limit=5, status="done")
@@ -798,6 +813,7 @@ def test_extended_agy_flags_capabilities_and_wait_seconds(
         assert any(m["id"] == "gemini-4-hydrogen-high" for m in caps["models"])
         assert "coder" in caps["agents"]
         assert caps["allow_skip_permissions"] is True
+        assert caps["root_idle_timeout"] == 75
         for raw_key in ("models_raw", "agents_raw", "usage_raw"):
             assert raw_key not in caps
     finally:
@@ -943,7 +959,7 @@ def test_token_usage_and_denied_actions_in_task_status(
     repo.mkdir()
     monkeypatch.setenv("AGY_BUS_DIR", str(bus_dir))
 
-    enq = mcp_server.enqueue_task(prompt="fmt=stream_stats", cwd=str(repo), preset="code")
+    enq = mcp_server.enqueue_task(prompt="fmt=stream_stats", cwd=str(repo), mode="accept-edits")
     assert enq["mode"] == "accept-edits"
 
     worker = AgyBusWorker(
@@ -1062,7 +1078,7 @@ def test_default_gemini_model_and_quota_warnings(
 
     explicit = mcp_server.enqueue_task(prompt="hello", cwd=str(repo), model="gemini-4-hydrogen-high")
     assert explicit["model"] == "gemini-4-hydrogen-high"
-    assert "effort" not in explicit  # tier suffix still suppresses preset effort
+    assert "effort" not in explicit
 
     caps = mcp_server.get_agy_capabilities()
     assert caps["quota_low"] is True
@@ -1708,3 +1724,345 @@ def test_version_matches_pyproject() -> None:
     data = tomllib.loads((root / "pyproject.toml").read_text(encoding="utf-8"))
     assert package_version == data["project"]["version"]
     assert package_version == "0.3.0"
+
+
+def test_root_agent_idle_guard_terminates_and_preserves_git_diff_stat(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify root agent idle guard terminates stuck agy quickly while preserving git_diff_stat, conv_id, and usage."""
+    bus_dir = tmp_path / "bus_root_idle"
+    repo = tmp_path / "git_repo"
+    repo.mkdir()
+    monkeypatch.setenv("AGY_BUS_DIR", str(bus_dir))
+
+    subprocess.run(["git", "init", "-q"], cwd=repo, check=True)
+    subprocess.run(["git", "config", "user.email", "test@example.com"], cwd=repo, check=True)
+    subprocess.run(["git", "config", "user.name", "Tester"], cwd=repo, check=True)
+    (repo / "feature.py").write_text("v = 1\n", encoding="utf-8")
+    subprocess.run(["git", "add", "feature.py"], cwd=repo, check=True)
+    subprocess.run(["git", "commit", "-q", "-m", "init"], cwd=repo, check=True)
+
+    stuck_agy = tmp_path / "stuck_idle_agy.py"
+    stuck_agy.write_text(
+        "#!/usr/bin/env python3\n"
+        "import json, os, sys, time\n"
+        "from pathlib import Path\n"
+        "print(json.dumps({'event': 'init', 'conversation_id': 'conv-idle-99'}), flush=True)\n"
+        "(Path(os.getcwd()) / 'feature.py').write_text('v = 2\\n', encoding='utf-8')\n"
+        "print(json.dumps({'event': 'step_update', 'step_update': {'state': 'DONE', 'usage': {'input_tokens': 25, 'output_tokens': 15, 'cache_read_tokens': 5, 'total_tokens': 45}}}), flush=True)\n"
+        "print('root agent idle; waiting for 1 background task(s) to finish', file=sys.stderr, flush=True)\n"
+        "time.sleep(20)\n",
+        encoding="utf-8",
+    )
+    stuck_agy.chmod(0o755)
+
+    enq = mcp_server.enqueue_task(prompt="edit feature.py", cwd=str(repo), mode="accept-edits")
+    cfg = WorkerConfig(
+        bus_dir=bus_dir,
+        agy_bin=str(stuck_agy),
+        poll_interval=0.05,
+        task_timeout=20,
+        idle_timeout=20,
+        root_idle_timeout=1,
+        notify=False,
+    )
+    worker = AgyBusWorker(cfg)
+    claimed = db.claim_next_task(bus_dir=bus_dir)
+    assert claimed is not None
+
+    started = time.monotonic()
+    worker.execute_task(claimed)
+    elapsed = time.monotonic() - started
+
+    assert elapsed < 6.0
+    final = db.get_task(enq["task_id"], bus_dir=bus_dir)
+    assert final is not None
+    assert final["status"] == "failed"
+    assert final["exit_code"] == 124
+    assert "root agent stayed idle" in (final["summary"] or "").lower()
+    assert final["conversation_id"] == "conv-idle-99"
+    assert final["token_usage"] == {
+        "input_tokens": 25,
+        "output_tokens": 15,
+        "cache_read_tokens": 5,
+        "total_tokens": 45,
+    }
+    assert "feature.py" in (final["git_diff_stat"] or "")
+    log_text = Path(final["log_path"]).read_text(encoding="utf-8")
+    assert "[root-idle-guard]" in log_text
+
+
+def test_root_agent_idle_guard_resets_on_progress(tmp_path: Path) -> None:
+    """If agy emits new progress after root agent idle, the guard must reset and let it finish cleanly."""
+    bus_dir = tmp_path / "bus_root_idle_recover"
+    repo = tmp_path / "repo"
+    repo.mkdir()
+
+    recover_agy = tmp_path / "recover_idle_agy.py"
+    recover_agy.write_text(
+        "#!/usr/bin/env python3\n"
+        "import json, sys, time\n"
+        "print(json.dumps({'event': 'init', 'conversation_id': 'conv-recover-1'}), flush=True)\n"
+        "print('root agent idle; waiting for 1 background task(s) to finish', file=sys.stderr, flush=True)\n"
+        "time.sleep(0.4)\n"
+        "print(json.dumps({'event': 'step_update', 'step_update': {'text_delta': 'background finished'}}), flush=True)\n"
+        "time.sleep(0.4)\n"
+        "print(json.dumps({'event': 'result', 'result': {'status': 'SUCCESS', 'text': 'all good'}}), flush=True)\n",
+        encoding="utf-8",
+    )
+    recover_agy.chmod(0o755)
+
+    t = db.enqueue_task(prompt="recover", cwd=str(repo), mode="accept-edits", bus_dir=bus_dir)
+    cfg = WorkerConfig(
+        bus_dir=bus_dir,
+        agy_bin=str(recover_agy),
+        poll_interval=0.05,
+        task_timeout=15,
+        idle_timeout=15,
+        root_idle_timeout=2,
+        notify=False,
+    )
+    worker = AgyBusWorker(cfg)
+    claimed = db.claim_next_task(bus_dir=bus_dir)
+    assert claimed is not None
+    worker.execute_task(claimed)
+
+    final = db.get_task(t["task_id"], bus_dir=bus_dir)
+    assert final is not None
+    assert final["status"] == "done"
+    assert final["exit_code"] == 0
+    assert final["conversation_id"] == "conv-recover-1"
+    assert "all good" in (final["summary"] or "")
+
+
+def test_is_readonly_shell_command_safety_matrix() -> None:
+    """Verify conservative auto-read-only command classifier has zero false positives on mutating commands."""
+    safe_commands = [
+        "git status",
+        "git status -sb",
+        "git log -n 10 --oneline",
+        "git diff --stat",
+        "git show HEAD --stat",
+        "git branch --list",
+        "git branch -a",
+        "git rev-parse HEAD",
+        "git -C /tmp/repo status -sb",
+        "gh pr checks 565",
+        "gh pr view 565 --json statusCheckRollup",
+        "gh issue list --state open",
+        "gh run view 12345",
+        "ls -la src/",
+        "cat README.md | grep agy | wc -l",
+        "head -n 20 file.txt && tail -n 10 file.txt",
+        "rg -n 'TODO' src/",
+        "sed -n '1,20p' README.md",
+        "find src -name '*.py'",
+        "git status 2>&1",
+        "git status 2>/dev/null",
+        "pwd && which python3",
+    ]
+    for cmd in safe_commands:
+        assert mcp_server.is_readonly_shell_command(cmd) is True, f"Expected read-only: {cmd}"
+
+    unsafe_commands = [
+        "",
+        "rm -rf tmp",
+        "touch marker.txt",
+        "git commit -m 'msg'",
+        "git push origin main",
+        "git checkout -b feat",
+        "git branch -D old",
+        "git branch -m a b",
+        "git tag v1.0.0",
+        "git remote add origin https://example.com",
+        "git stash pop",
+        "git status && git push",
+        "gh pr merge 565",
+        "gh pr create --title x",
+        "gh issue close 1",
+        "echo hi > out.txt",
+        "cat a >> b",
+        "sed -i '' 's/a/b/g' file.txt",
+        "find . -delete",
+        "find . -exec rm {} +",
+        "pytest -q",
+        "cargo test",
+        "python3 script.py",
+        "echo $(id)",
+        "echo `id`",
+        "(git status)",
+        "git status &",
+        "git status\ngit push",
+        "ls -la > /tmp/list.txt",
+    ]
+    for cmd in unsafe_commands:
+        assert mcp_server.is_readonly_shell_command(cmd) is False, f"Expected NOT read-only: {cmd}"
+
+
+def test_run_host_command_auto_readonly_bypass_integration(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Default read_only=False auto-detects safe diagnostic commands and bypasses same-cwd mutex."""
+    bus_dir = tmp_path / "bus_auto_ro"
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    monkeypatch.setenv("AGY_BUS_DIR", str(bus_dir))
+    subprocess.run(["git", "init", "-q"], cwd=repo, check=True)
+
+    fake_agy = tmp_path / "fake_slow_agy.py"
+    fake_agy.write_text(
+        "#!/usr/bin/env python3\n"
+        "import json, time\n"
+        "time.sleep(0.9)\n"
+        "print(json.dumps({'event': 'result', 'conversation_id': 'c-auto-ro', 'text': 'done'}), flush=True)\n",
+        encoding="utf-8",
+    )
+    fake_agy.chmod(0o755)
+
+    t_agy = mcp_server.enqueue_task(prompt="slow", cwd=str(repo), mode="accept-edits")
+    worker = AgyBusWorker(
+        WorkerConfig(
+            bus_dir=bus_dir,
+            agy_bin=str(fake_agy),
+            poll_interval=0.05,
+            max_workers=2,
+            max_shell_workers=3,
+            notify=False,
+        )
+    )
+    thread = threading.Thread(target=worker.run_forever, daemon=True)
+    thread.start()
+    try:
+        deadline = time.monotonic() + 5.0
+        while time.monotonic() < deadline:
+            cur = db.get_task(t_agy["task_id"], bus_dir=bus_dir)
+            if cur and cur["status"] == "running":
+                break
+            time.sleep(0.02)
+        assert db.get_task(t_agy["task_id"], bus_dir=bus_dir)["status"] == "running"
+
+        # Enqueue mutating command (wait_seconds=0) and read-only git status (default read_only=False!)
+        t_mut = asyncio.run(
+            mcp_server.run_host_command(command="touch marker.txt", cwd=str(repo), wait_seconds=0)
+        )
+        t_diag = asyncio.run(
+            mcp_server.run_host_command(command="git status -sb", cwd=str(repo), wait_seconds=5)
+        )
+        assert t_diag["status"] == "done"
+        assert t_diag["mode"] == "plan"  # auto-promoted to read-only
+
+        res = _wait_for_statuses(bus_dir, [t_agy["task_id"], t_mut["task_id"]], {"done", "failed"})
+        s_agy = res[t_agy["task_id"]]
+        s_mut = res[t_mut["task_id"]]
+        s_diag = db.get_task(t_diag["task_id"], bus_dir=bus_dir)
+        assert s_diag is not None
+        assert s_diag["updated_at"] < s_agy["updated_at"]
+        assert s_mut["started_at"] >= s_agy["updated_at"]
+        assert (repo / "marker.txt").is_file()
+    finally:
+        worker.stop()
+        thread.join(timeout=5)
+
+
+def test_enqueue_task_slim_schema_extra_args_security_and_legacy_migration(tmp_path: Path) -> None:
+    """Verify MCP schema has exact 8+1 params, extra_args enforces security/plan guards, and legacy DB migrates."""
+    import sqlite3
+
+    # 1. Verify stdio MCP tools/list exposes exactly the 8+1 parameters on enqueue_task
+    bus_dir = tmp_path / "bus_slim_schema"
+    env = os.environ.copy()
+    env["AGY_BUS_DIR"] = str(bus_dir)
+    proc = subprocess.Popen(
+        [sys.executable, "-m", "agy_bus.mcp_server"],
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        env=env,
+    )
+    assert proc.stdin is not None and proc.stdout is not None
+    try:
+        proc.stdin.write(json.dumps({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "initialize",
+            "params": {"protocolVersion": "2024-11-05", "capabilities": {}, "clientInfo": {"name": "t", "version": "1"}},
+        }) + "\n")
+        proc.stdin.flush()
+        proc.stdout.readline()
+        proc.stdin.write(json.dumps({"jsonrpc": "2.0", "method": "notifications/initialized"}) + "\n")
+        proc.stdin.write(json.dumps({"jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {}}) + "\n")
+        proc.stdin.flush()
+        tools_resp = json.loads(proc.stdout.readline())
+        enq_tool = next(t for t in tools_resp["result"]["tools"] if t["name"] == "enqueue_task")
+        prop_names = set(enq_tool["inputSchema"]["properties"].keys())
+        assert prop_names == {
+            "prompt",
+            "cwd",
+            "mode",
+            "model",
+            "conversation_id",
+            "timeout_seconds",
+            "skip_permissions",
+            "use_sandbox",
+            "extra_args",
+        }
+    finally:
+        proc.stdin.close()
+        proc.terminate()
+        proc.wait(timeout=5)
+
+    # 2. extra_args security guard and plan-mode guard
+    with pytest.raises(PermissionError, match="AGY_ALLOW_SKIP_PERMISSIONS"):
+        build_agy_command(
+            {"prompt": "x", "mode": "accept-edits", "extra_args": ["--dangerously-skip-permissions"]},
+            "agy",
+            allow_skip_permissions=False,
+        )
+    plan_cmd = build_agy_command(
+        {"prompt": "x", "mode": "plan", "extra_args": ["--disable-slash-commands", "--effort", "high"]},
+        "agy",
+    )
+    assert "--disable-slash-commands" not in plan_cmd
+    assert "--effort" in plan_cmd and "high" in plan_cmd
+
+    # 3. Legacy DB without extra_args column migrates cleanly
+    legacy_dir = tmp_path / "bus_legacy_extra"
+    legacy_dir.mkdir()
+    (legacy_dir / "logs").mkdir()
+    conn = sqlite3.connect(str(legacy_dir / "bus.db"))
+    try:
+        conn.execute(
+            """
+            CREATE TABLE tasks (
+                id TEXT PRIMARY KEY,
+                prompt TEXT NOT NULL,
+                cwd TEXT NOT NULL,
+                mode TEXT NOT NULL DEFAULT 'accept-edits',
+                use_sandbox INTEGER NOT NULL DEFAULT 1,
+                conversation_id TEXT,
+                status TEXT NOT NULL DEFAULT 'pending',
+                exit_code INTEGER,
+                summary TEXT,
+                log_path TEXT NOT NULL,
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL
+            );
+            """
+        )
+        conn.execute(
+            "INSERT INTO tasks (id, prompt, cwd, log_path, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?);",
+            ("old-1", "legacy", str(tmp_path), str(legacy_dir / "logs" / "old-1.log"), "2026-01-01T00:00:00Z", "2026-01-01T00:00:00Z"),
+        )
+        conn.commit()
+    finally:
+        conn.close()
+
+    old_row = db.get_task("old-1", bus_dir=legacy_dir)
+    assert old_row is not None
+    assert old_row["extra_args"] == []
+    new_enq = db.enqueue_task(prompt="new", cwd=str(tmp_path), extra_args=["--effort", "low"], bus_dir=legacy_dir)
+    new_row = db.get_task(new_enq["task_id"], bus_dir=legacy_dir)
+    assert new_row is not None and new_row["extra_args"] == ["--effort", "low"]

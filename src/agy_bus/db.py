@@ -146,6 +146,7 @@ def _migrate_schema(conn: sqlite3.Connection) -> None:
         ("token_usage", "TEXT"),
         ("denied_actions", "TEXT"),
         ("kind", "TEXT NOT NULL DEFAULT 'agy'"),
+        ("extra_args", "TEXT"),
     )
     for col, col_type in migrations:
         if col not in existing:
@@ -192,6 +193,7 @@ def init_db(bus_dir: str | Path | None = None) -> Path:
                     project TEXT,
                     remote_agent INTEGER NOT NULL DEFAULT 0,
                     skip_permissions INTEGER NOT NULL DEFAULT 0,
+                    extra_args TEXT,
                     status TEXT NOT NULL DEFAULT 'pending',
                     exit_code INTEGER,
                     summary TEXT,
@@ -241,6 +243,8 @@ def _row_to_dict(row: sqlite3.Row) -> dict[str, Any]:
     data["denied_actions"] = _parse_json_column(data.get("denied_actions"), default=[])
     if data["denied_actions"] is None:
         data["denied_actions"] = []
+    raw_extra = _parse_json_column(data.get("extra_args"), default=[])
+    data["extra_args"] = raw_extra if isinstance(raw_extra, list) else []
     return data
 
 
@@ -288,6 +292,7 @@ def enqueue_task(
     project: str | None = None,
     remote_agent: bool = False,
     skip_permissions: bool = False,
+    extra_args: Iterable[str] | None = None,
     kind: str = "agy",
     bus_dir: str | Path | None = None,
 ) -> dict[str, Any]:
@@ -322,6 +327,14 @@ def enqueue_task(
     clean_settings = _validate_inline_json_or_path(settings, "settings")
     clean_dirs = [canonicalize_cwd(d) for d in (add_dirs or ()) if d and d.strip()]
     dirs_json = json.dumps(clean_dirs, ensure_ascii=False) if clean_dirs else None
+    clean_extra_args: list[str] = []
+    for arg in extra_args or ():
+        if not isinstance(arg, str):
+            raise ValueError(f"extra_args items must be strings, got: {type(arg).__name__}")
+        stripped_arg = arg.strip()
+        if stripped_arg:
+            clean_extra_args.append(stripped_arg)
+    extra_args_json = json.dumps(clean_extra_args, ensure_ascii=False) if clean_extra_args else None
 
     normalized_cwd = canonicalize_cwd(cwd)
 
@@ -339,7 +352,7 @@ def enqueue_task(
                     model, effort, agent, add_dirs,
                     json_schema, continue_latest, timeout_seconds,
                     disable_slash_commands, settings, project,
-                    remote_agent, skip_permissions,
+                    remote_agent, skip_permissions, extra_args,
                     status, exit_code, summary, log_path,
                     started_at, pid, cancel_requested, git_diff_stat,
                     created_at, updated_at
@@ -348,7 +361,7 @@ def enqueue_task(
                     ?, ?, ?, ?,
                     ?, ?, ?,
                     ?, ?, ?,
-                    ?, ?,
+                    ?, ?, ?,
                     'pending', NULL, NULL, ?,
                     NULL, NULL, 0, NULL,
                     ?, ?
@@ -374,6 +387,7 @@ def enqueue_task(
                     clean_project,
                     1 if remote_agent else 0,
                     1 if skip_permissions else 0,
+                    extra_args_json,
                     log_path,
                     now,
                     now,
@@ -405,6 +419,7 @@ def enqueue_task(
         "project": clean_project,
         "remote_agent": bool(remote_agent),
         "skip_permissions": bool(skip_permissions),
+        "extra_args": clean_extra_args,
         "created_at": now,
     }
 
