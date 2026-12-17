@@ -727,12 +727,18 @@ def recover_stale_tasks(
 def prune_tasks(
     keep_days: int = 14,
     keep_min: int = 50,
+    max_tasks: int | None = None,
     dry_run: bool = False,
     bus_dir: str | Path | None = None,
 ) -> dict[str, Any]:
-    """Prune old terminal tasks and their log files while preserving at least keep_min recent tasks."""
+    """Prune old terminal tasks and their log files while preserving at least keep_min recent tasks.
+
+    When ``max_tasks`` is set (> 0), terminal tasks beyond the newest ``max(max_tasks, keep_min)``
+    tasks are also pruned even if they are newer than ``keep_days``.
+    """
     safe_days = max(0, int(keep_days))
     safe_min = max(0, int(keep_min))
+    safe_max = max(0, int(max_tasks)) if max_tasks is not None else 0
     cutoff = (datetime.now(timezone.utc) - timedelta(days=safe_days)).isoformat(timespec="milliseconds")
 
     with _db_conn(bus_dir) as conn:
@@ -757,7 +763,29 @@ def prune_tasks(
                 (cutoff,),
             ).fetchall()
 
-            to_delete = [r for r in candidates if r["id"] not in keep_ids]
+            to_delete_map: dict[str, sqlite3.Row] = {
+                r["id"]: r for r in candidates if r["id"] not in keep_ids
+            }
+
+            if safe_max > 0:
+                effective_cap = max(safe_max, safe_min)
+                overflow = conn.execute(
+                    """
+                    SELECT id, log_path FROM tasks
+                    WHERE status IN ('done', 'failed', 'cancelled')
+                      AND id NOT IN (
+                          SELECT id FROM tasks
+                          ORDER BY created_at DESC, rowid DESC
+                          LIMIT ?
+                      );
+                    """,
+                    (effective_cap,),
+                ).fetchall()
+                for row in overflow:
+                    if row["id"] not in keep_ids:
+                        to_delete_map[row["id"]] = row
+
+            to_delete = list(to_delete_map.values())
             deleted_tasks = len(to_delete)
             deleted_logs = 0
             freed_bytes = 0
@@ -794,4 +822,5 @@ def prune_tasks(
         "dry_run": bool(dry_run),
         "keep_days": safe_days,
         "keep_min": safe_min,
+        "max_tasks": safe_max if safe_max > 0 else None,
     }

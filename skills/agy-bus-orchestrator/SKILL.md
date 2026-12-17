@@ -49,9 +49,10 @@ Never send vague 1-line prompts like `"fix the bug"`. Every `enqueue_task(prompt
 4. **Verification**: Exact targeted compile/unit-test command `agy` must run **synchronously in the foreground** before finishing (e.g., `pytest -q tests/test_foo.py`, `cargo check && cargo test --lib foo`). Keep targeted checks inside `agy` so it can self-fix issues, offload long full integration suites and CI pipelines to L2 `run_host_command`, and instruct `agy` not to spawn detached background commands (which can trigger the Worker's `root agent idle` short-timeout guard).
 
 ### L2 `run_host_command` Guardrails
-- Safe read-only diagnostic commands (`git status`, `git log`, `git diff`, `gh pr checks`, `ls`, `cat`, `rg`, `grep`, etc.) are **automatically detected as read-only** and bypass same-`cwd` serialization. You can still pass `read_only=True` explicitly for other non-mutating inspection commands.
-- For long-running mutating/batch scripts (e.g. media/build pipelines), pass an explicit `timeout_seconds` (e.g., `600–900`) and ensure resumability rather than cutting timeouts aggressively.
-- For CI checks, prefer a bounded polling loop over an unbounded `gh pr checks --watch` that can hit the default 120s timeout or block the same `cwd` queue.
+- **Standard PR CI waiter**: Prefer `~/.agy-bus/scripts/wait_pr_ci.sh <PR>` (with `read_only=True`, `timeout_seconds=600`) over ad-hoc bash `for` loops or unbounded `gh pr checks --watch`. It parses `gh pr checks --json`, handles exit code `8` cleanly, fails fast on the first failed/cancelled check, and is auto-detected as read-only.
+- **Explicit `read_only=True` for multi-line diagnostics**: Single-line safe commands (`git status/log/diff`, `gh pr checks/list/view`, `ls`, `cat`, `rg`, `grep`, `wait_pr_ci.sh`, etc.) are automatically detected as read-only and bypass same-`cwd` serialization. For multi-line or loop-based read-only inspection commands, **always pass `read_only=True` explicitly** so they do not lock out writes in the same repo.
+- **Single-quoted heredoc for inline scripts**: For any multi-line Python/JSON processing via `run_host_command`, use `python3 - <<'PY' ... PY` instead of `python3 -c "..."` to eliminate shell quote-escaping and f-string `SyntaxError` retries.
+- **Long mutating/batch scripts**: Pass an explicit `timeout_seconds` (e.g., `600–900`) and ensure resumability rather than relying on the 120s default.
 
 ## 4. `enqueue_task` Parameter Selection Guide (8 Core + `extra_args`)
 

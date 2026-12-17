@@ -36,7 +36,7 @@ agy-bus bridges this client with the local `agy` CLI through an asynchronous SQL
 Operating rules:
 1. Gemini-first to save agy quota:
    - Handle reading, planning, code review, and normal file edits yourself in this Gemini Task chat (Connected Folders) — 0 agy tokens.
-   - For deterministic host-side commands outside the sandbox (pytest/.venv/uv/Python 3.11+, builds, linters, git commit/push, gh pr, SSH), use `run_host_command` (0 agy tokens, 1-5s, inherits full host PATH/Keychain/gitconfig). Set `read_only=True` for non-mutating inspection commands (common read-only commands such as `git status/log/diff`, `gh pr checks/list/view`, `ls`, `cat`, `grep`, `rg`, `sed -n` also bypass same-cwd locking automatically). For long-running mutating/batch scripts (e.g. audio/build pipelines), pass an explicit `timeout_seconds` (e.g. 600-900) instead of relying on the 120s default; for CI waits, prefer a bounded polling loop over an unbounded `--watch`.
+   - For deterministic host-side commands outside the sandbox (pytest/.venv/uv/Python 3.11+, builds, linters, git commit/push, gh pr, SSH), use `run_host_command` (0 agy tokens, 1-5s, inherits full host PATH/Keychain/gitconfig). Set `read_only=True` for non-mutating inspection/monitoring commands — especially multi-line scripts or loops, since automatic read-only detection only covers single-line safe commands (`git status/log/diff`, `gh pr checks/list/view`, `ls`, `cat`, `grep`, `rg`, `sed -n`, `wait_pr_ci.sh`). For PR CI waits, prefer `~/.agy-bus/scripts/wait_pr_ci.sh <PR>` (with `read_only=True`, `timeout_seconds=600`) over ad-hoc bash polling loops or `--watch`. For multi-line Python/JSON snippets, use single-quoted heredoc (`python3 - <<'PY'`) instead of nested `python3 -c "..."` quotes. For long-running mutating/batch scripts (e.g. audio/build pipelines), pass an explicit `timeout_seconds` (e.g. 600-900) instead of relying on the 120s default.
    - Use `enqueue_task` (spawns `agy` AI agent) only when you need autonomous multi-turn coding/debugging, cross-repo parallel refactors, or independent cross-check reviews. Batch commands into a single shell call when possible.
    - Call `get_agy_capabilities` first if you need to check Worker liveness, structured `models`/`agents`, or remaining `usage` quota. If `quota_low` is true or `quota_warnings` is non-empty, delay non-essential agy work or stay on a Gemini model with remaining quota.
 2. Enqueue self-contained prompts (goal, scope, constraints, verification command) via `enqueue_task`.
@@ -269,6 +269,7 @@ _SAFE_READONLY_BINS = frozenset(
         "stat", "file", "du", "df", "uname", "date", "env", "printenv",
         "echo", "printf", "true", "false", "sort", "uniq", "cut", "tr",
         "basename", "dirname", "realpath", "readlink", "id", "whoami", "hostname",
+        "wait_pr_ci.sh",
     }
 )
 _READONLY_GIT_SUBCOMMANDS = frozenset(
@@ -393,6 +394,8 @@ def _is_readonly_segment(segment: str) -> bool:
     args = tokens[1:]
 
     if cmd in _SAFE_READONLY_BINS:
+        return True
+    if cmd in ("bash", "sh") and args and Path(args[0]).name == "wait_pr_ci.sh":
         return True
     if cmd == "sed":
         has_quiet = False
@@ -541,7 +544,7 @@ async def run_host_command(
 ) -> dict[str, Any]:
     """Run a deterministic shell command directly on the host Worker WITHOUT invoking the agy LLM (0 agy tokens, 1-5s).
     Prefer this over `enqueue_task` for running tests (.venv/pytest/unittest), builds, linters, git commit/push, or gh CLI.
-    Inherits host PATH, ~/.gitconfig, SSH/Keychain, and shares per-cwd serialization and live logs with agy tasks (read-only diagnostics bypass same-cwd locking via `read_only=True` or automatic safe-command detection). For long mutating/batch scripts, pass an explicit `timeout_seconds` (e.g. 600-900); for CI waits, prefer a bounded polling loop over an unbounded `--watch`.
+    Inherits host PATH, ~/.gitconfig, SSH/Keychain, and shares per-cwd serialization and live logs with agy tasks (set `read_only=True` for multi-line/loop read-only diagnostics; single-line safe commands and `wait_pr_ci.sh` are auto-detected). For PR CI waits, prefer `~/.agy-bus/scripts/wait_pr_ci.sh <PR>` with `read_only=True` and `timeout_seconds=600`. For multi-line Python/JSON snippets, prefer `python3 - <<'PY'` over nested `python3 -c "..."`. For long mutating/batch scripts, pass an explicit `timeout_seconds` (e.g. 600-900).
     """
     auto_read_only = (not read_only) and is_readonly_shell_command(command)
     effective_read_only = bool(read_only or auto_read_only)

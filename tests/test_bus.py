@@ -2066,3 +2066,104 @@ def test_enqueue_task_slim_schema_extra_args_security_and_legacy_migration(tmp_p
     new_enq = db.enqueue_task(prompt="new", cwd=str(tmp_path), extra_args=["--effort", "low"], bus_dir=legacy_dir)
     new_row = db.get_task(new_enq["task_id"], bus_dir=legacy_dir)
     assert new_row is not None and new_row["extra_args"] == ["--effort", "low"]
+
+
+def test_truncate_git_diff_stat_preserves_summary_tail() -> None:
+    from agy_bus.worker import MAX_GIT_DIFF_CHARS, truncate_git_diff_stat
+
+    file_lines = [f" src/module_{i:02d}/very_long_filename_example.py | {i + 1} +++-" for i in range(30)]
+    tail = " 30 files changed, 480 insertions(+), 120 deletions(-)"
+    full = "\n".join(file_lines + [tail])
+    assert len(full) > MAX_GIT_DIFF_CHARS
+
+    truncated = truncate_git_diff_stat(full, MAX_GIT_DIFF_CHARS)
+    assert len(truncated) <= MAX_GIT_DIFF_CHARS
+    assert truncated.endswith(tail.strip())
+    assert "...[truncated; see log_path for full diff]" in truncated
+    assert "module_00" in truncated
+
+
+def test_prune_tasks_enforces_max_tasks_cap(tmp_path: Path) -> None:
+    bus_dir = tmp_path / "bus_prune_cap"
+    repo = tmp_path / "repo"
+    repo.mkdir()
+
+    for i in range(6):
+        t = db.enqueue_task(prompt=f"recent task {i}", cwd=str(repo), bus_dir=bus_dir)
+        Path(t["log_path"]).write_text(f"log {i}\n", encoding="utf-8")
+        db.complete_task(t["task_id"], "done", 0, f"ok {i}", bus_dir=bus_dir)
+
+    # All 6 tasks are brand new (< 7 days), so only max_tasks=3 should prune the oldest 3.
+    res = db.prune_tasks(keep_days=7, keep_min=2, max_tasks=3, bus_dir=bus_dir)
+    assert res["deleted_tasks"] == 3
+    assert res["deleted_logs"] == 3
+    assert res["max_tasks"] == 3
+    remaining = db.list_tasks(limit=20, bus_dir=bus_dir)
+    assert len(remaining) == 3
+
+
+def test_wait_pr_ci_readonly_detection_and_script_behavior(tmp_path: Path) -> None:
+    # 1. Auto-readonly detection covers wait_pr_ci.sh directly and via bash/sh
+    assert mcp_server.is_readonly_shell_command("~/.agy-bus/scripts/wait_pr_ci.sh 580") is True
+    assert mcp_server.is_readonly_shell_command("bash ~/.agy-bus/scripts/wait_pr_ci.sh 580 --interval 10") is True
+    assert mcp_server.is_readonly_shell_command("bash /tmp/other.sh 580") is False
+
+    # 2. Functional test of scripts/wait_pr_ci.sh with a mock `gh` CLI
+    script_path = Path(__file__).resolve().parents[1] / "scripts" / "wait_pr_ci.sh"
+    assert script_path.is_file()
+
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    state_file = tmp_path / "gh_calls.txt"
+    mock_gh = bin_dir / "gh"
+    mock_gh.write_text(
+        "#!/usr/bin/env python3\n"
+        "import json, os, sys\n"
+        "from pathlib import Path\n"
+        "mode = os.environ['MOCK_GH_MODE']\n"
+        "sf = Path(os.environ['MOCK_GH_STATE'])\n"
+        "n = int(sf.read_text()) if sf.exists() else 0\n"
+        "n += 1\n"
+        "sf.write_text(str(n))\n"
+        "if mode == 'pending_then_pass':\n"
+        "    if n == 1:\n"
+        "        print(json.dumps([{'name': 'lint', 'bucket': 'pass', 'state': 'SUCCESS'}, {'name': 'test', 'bucket': 'pending', 'state': 'IN_PROGRESS'}]))\n"
+        "        sys.exit(8)\n"
+        "    print(json.dumps([{'name': 'lint', 'bucket': 'pass', 'state': 'SUCCESS'}, {'name': 'test', 'bucket': 'pass', 'state': 'SUCCESS'}]))\n"
+        "    sys.exit(0)\n"
+        "if mode == 'fail_fast':\n"
+        "    print(json.dumps([{'name': 'lint', 'bucket': 'fail', 'state': 'FAILURE', 'link': 'https://example/1'}, {'name': 'test', 'bucket': 'pending', 'state': 'IN_PROGRESS'}]))\n"
+        "    sys.exit(1)\n"
+        "if mode == 'always_pending':\n"
+        "    print(json.dumps([{'name': 'test', 'bucket': 'pending', 'state': 'IN_PROGRESS'}]))\n"
+        "    sys.exit(8)\n",
+        encoding="utf-8",
+    )
+    mock_gh.chmod(0o755)
+
+    base_env = os.environ.copy()
+    base_env["PATH"] = f"{bin_dir}:{base_env.get('PATH', '')}"
+    base_env["MOCK_GH_STATE"] = str(state_file)
+
+    # Case A: exit code 8 on poll 1 -> pass on poll 2
+    state_file.unlink(missing_ok=True)
+    env_a = {**base_env, "MOCK_GH_MODE": "pending_then_pass"}
+    r_a = subprocess.run([str(script_path), "580", "--interval", "0", "--max-polls", "3"], env=env_a, capture_output=True, text=True)
+    assert r_a.returncode == 0, r_a.stdout + r_a.stderr
+    assert "PENDING" in r_a.stdout and "PASS" in r_a.stdout
+
+    # Case B: fail-fast on first poll even when another check is still pending
+    state_file.unlink(missing_ok=True)
+    env_b = {**base_env, "MOCK_GH_MODE": "fail_fast"}
+    r_b = subprocess.run([str(script_path), "580", "--interval", "0", "--max-polls", "5"], env=env_b, capture_output=True, text=True)
+    assert r_b.returncode == 1
+    assert "FAILED checks:" in r_b.stdout and "lint" in r_b.stdout
+    assert int(state_file.read_text()) == 1
+
+    # Case C: timeout returns 124 after max-polls
+    state_file.unlink(missing_ok=True)
+    env_c = {**base_env, "MOCK_GH_MODE": "always_pending"}
+    r_c = subprocess.run([str(script_path), "580", "--interval", "0", "--max-polls", "2"], env=env_c, capture_output=True, text=True)
+    assert r_c.returncode == 124
+    assert int(state_file.read_text()) == 2
+

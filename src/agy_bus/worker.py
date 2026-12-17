@@ -108,8 +108,9 @@ DEFAULT_STARTUP_RETRY_DELAY = 3.0
 DEFAULT_CAPABILITIES_INTERVAL = 600.0
 DEFAULT_HEARTBEAT_INTERVAL = 20.0
 DEFAULT_PRUNE_INTERVAL = 86400.0
-DEFAULT_RETENTION_DAYS = 14
+DEFAULT_RETENTION_DAYS = 7
 DEFAULT_RETENTION_MIN = 50
+DEFAULT_RETENTION_MAX = 500
 DEFAULT_SHELL_NOTIFY_THRESHOLD_SECONDS = 60.0
 MAX_SUMMARY_CHARS = 4000
 MAX_GIT_DIFF_CHARS = 600
@@ -142,6 +143,7 @@ class WorkerConfig:
     prune_interval: float = DEFAULT_PRUNE_INTERVAL
     retention_days: int = DEFAULT_RETENTION_DAYS
     retention_min: int = DEFAULT_RETENTION_MIN
+    retention_max: int = DEFAULT_RETENTION_MAX
 
     @classmethod
     def from_env(cls) -> "WorkerConfig":
@@ -174,6 +176,7 @@ class WorkerConfig:
             ),
             retention_days=max(0, int(os.environ.get("AGY_RETENTION_DAYS", str(DEFAULT_RETENTION_DAYS)))),
             retention_min=max(0, int(os.environ.get("AGY_RETENTION_MIN", str(DEFAULT_RETENTION_MIN)))),
+            retention_max=max(0, int(os.environ.get("AGY_RETENTION_MAX", str(DEFAULT_RETENTION_MAX)))),
         )
 
 
@@ -185,6 +188,30 @@ def truncate_summary(text: str, max_chars: int = MAX_SUMMARY_CHARS) -> str:
     suffix = "\n...[truncated; see log_path for full output]"
     budget = max(0, max_chars - len(suffix))
     return cleaned[:budget].rstrip() + suffix
+
+
+def truncate_git_diff_stat(text: str, max_chars: int = MAX_GIT_DIFF_CHARS) -> str:
+    """Truncate git status/diff stat while preserving the trailing summary line (e.g. N files changed)."""
+    cleaned = text.strip()
+    if len(cleaned) <= max_chars:
+        return cleaned
+    lines = cleaned.splitlines()
+    last_line = lines[-1].strip() if lines else ""
+    looks_like_stat_tail = (
+        len(lines) >= 2
+        and "changed" in last_line
+        and any(tok in last_line for tok in ("file", "insertion", "deletion"))
+    )
+    if not looks_like_stat_tail:
+        return truncate_summary(cleaned, max_chars)
+
+    marker = "\n...[truncated; see log_path for full diff]\n"
+    tail_block = marker + last_line
+    head_budget = max_chars - len(tail_block)
+    if head_budget < 40:
+        return truncate_summary(cleaned, max_chars)
+    head_text = "\n".join(lines[:-1])[:head_budget].rstrip()
+    return head_text + tail_block
 
 
 def truncate_tail_summary(text: str, max_chars: int = MAX_SUMMARY_CHARS) -> str:
@@ -762,7 +789,7 @@ def collect_git_diff_stat(cwd: str, start_head: str | None = None) -> str | None
                     parts.append(f"commits {start_head[:7]}..{cur_head[:7]}:\n{commit_out}")
         if not parts:
             return None
-        return truncate_summary("\n\n".join(parts), MAX_GIT_DIFF_CHARS)
+        return truncate_git_diff_stat("\n\n".join(parts), MAX_GIT_DIFF_CHARS)
     except Exception:
         return None
 
@@ -882,6 +909,7 @@ class AgyBusWorker:
             res = db.prune_tasks(
                 keep_days=self.config.retention_days,
                 keep_min=self.config.retention_min,
+                max_tasks=self.config.retention_max,
                 bus_dir=self.config.bus_dir,
             )
             if res["deleted_tasks"] > 0:
