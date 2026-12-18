@@ -16,7 +16,7 @@
     <key>EnvironmentVariables</key>
     <dict>
         <key>PATH</key>
-        <string>/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin</string>
+        <string>__WORKER_PATH__</string>
         <key>AGY_BUS_DIR</key>
         <string>__PROJECT_DIR__/.agy_bus</string>
         <key>AGY_BIN</key>

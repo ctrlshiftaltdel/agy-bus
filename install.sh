@@ -119,6 +119,58 @@ copy_to_clipboard() {
   return 0
 }
 
+build_worker_path() {
+  local zsh_path="" bash_path="" combined=""
+  # macOS default shell is zsh; read login zsh PATH first, then login bash PATH
+  if [[ -x /bin/zsh ]]; then
+    zsh_path="$(/bin/zsh -lc 'printf "\n__AGY_PATH__=%s\n" "$PATH"' 2>/dev/null | awk -F'__AGY_PATH__=' '/^__AGY_PATH__=/{val=$2} END{print val}' || true)"
+  fi
+  if [[ -x /bin/bash ]]; then
+    bash_path="$(/bin/bash -lc 'printf "\n__AGY_PATH__=%s\n" "$PATH"' 2>/dev/null | awk -F'__AGY_PATH__=' '/^__AGY_PATH__=/{val=$2} END{print val}' || true)"
+  fi
+
+  local -a extra_dirs=(
+    "$HOME/Library/pnpm/bin"
+    "$HOME/Library/pnpm"
+    "$HOME/.local/bin"
+    "$HOME/.cargo/bin"
+    "$HOME/.volta/bin"
+    "$HOME/.fnm/current/bin"
+    "/opt/homebrew/bin"
+    "/usr/local/bin"
+    "/usr/bin"
+    "/bin"
+    "/usr/sbin"
+    "/sbin"
+  )
+
+  local extra_str=""
+  local d
+  for d in "${extra_dirs[@]}"; do
+    if [[ -d "$d" || "$d" == "/opt/homebrew/bin" || "$d" == "/usr/local/bin" || "$d" == "/usr/bin" || "$d" == "/bin" || "$d" == "/usr/sbin" || "$d" == "/sbin" ]]; then
+      extra_str="${extra_str:+${extra_str}:}${d}"
+    fi
+  done
+
+  combined="${zsh_path:+${zsh_path}:}${bash_path:+${bash_path}:}${PATH:+${PATH}:}${extra_str}"
+  awk -v raw="$combined" 'BEGIN {
+    n = split(raw, parts, ":");
+    out = "";
+    for (i = 1; i <= n; i++) {
+      p = parts[i];
+      if (p == "" || substr(p, 1, 1) != "/") continue;
+      if (!(p in seen)) {
+        seen[p] = 1;
+        out = (out == "" ? p : out ":" p);
+      }
+    }
+    gsub(/&/, "\\&amp;", out);
+    gsub(/</, "\\&lt;", out);
+    gsub(/>/, "\\&gt;", out);
+    print out;
+  }'
+}
+
 INSTALL_DIR="${AGY_BUS_INSTALL_DIR:-}"
 INSTALL_SERVICE=1
 UNINSTALL_SERVICE=0
@@ -243,12 +295,21 @@ WORKER_CMD="$PROJECT_DIR/.venv/bin/agy-bus-worker"
 CLI_CMD="$PROJECT_DIR/.venv/bin/agy-bus"
 SERVICE_STATE="skipped"
 
+WORKER_PATH="$(build_worker_path)"
 PLIST_TEMPLATE="$PROJECT_DIR/scripts/com.local.agy-bus.worker.plist.example"
 PLIST_LOCAL="$PROJECT_DIR/scripts/com.local.agy-bus.worker.plist"
 sed \
   -e "s|__PROJECT_DIR__|$PROJECT_DIR|g" \
   -e "s|__AGY_BIN__|$AGY_BIN|g" \
+  -e "s|__WORKER_PATH__|$WORKER_PATH|g" \
   "$PLIST_TEMPLATE" > "$PLIST_LOCAL"
+
+if [[ -d "$HOME/Library/pnpm" ]]; then
+  awk -v pnpm_home="$HOME/Library/pnpm" '
+    /<key>AGY_BUS_DIR<\/key>/ { print "        <key>PNPM_HOME</key>"; print "        <string>" pnpm_home "</string>"; print; next }
+    { print }
+  ' "$PLIST_LOCAL" > "$PLIST_LOCAL.tmp" && mv "$PLIST_LOCAL.tmp" "$PLIST_LOCAL"
+fi
 
 if [[ "$ALLOW_SKIP_PERMISSIONS" -eq 1 ]]; then
   awk '

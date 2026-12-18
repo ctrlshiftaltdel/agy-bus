@@ -2167,3 +2167,51 @@ def test_wait_pr_ci_readonly_detection_and_script_behavior(tmp_path: Path) -> No
     assert r_c.returncode == 124
     assert int(state_file.read_text()) == 2
 
+
+def test_install_sh_build_worker_path_and_plist_template(tmp_path: Path) -> None:
+    root = Path(__file__).resolve().parents[1]
+    install_sh = root / "install.sh"
+    plist_tpl = root / "scripts" / "com.local.agy-bus.worker.plist.example"
+
+    # 1. install.sh passes bash syntax check and template uses __WORKER_PATH__
+    syntax = subprocess.run(["bash", "-n", str(install_sh)], capture_output=True, text=True)
+    assert syntax.returncode == 0, syntax.stderr
+    assert "__WORKER_PATH__" in plist_tpl.read_text(encoding="utf-8")
+
+    # 2. Extract and run build_worker_path() in an isolated fake HOME with pnpm + .local/bin
+    fake_home = tmp_path / "fake_home"
+    (fake_home / "Library" / "pnpm" / "bin").mkdir(parents=True)
+    (fake_home / ".local" / "bin").mkdir(parents=True)
+    (fake_home / ".zprofile").write_text('export PATH="/custom/zsh/bin:$PATH"\n', encoding="utf-8")
+
+    func_lines: list[str] = []
+    in_func = False
+    for line in install_sh.read_text(encoding="utf-8").splitlines():
+        if line.startswith("build_worker_path() {"):
+            in_func = True
+        if in_func:
+            func_lines.append(line)
+            if line == "}":
+                break
+    assert func_lines, "build_worker_path() not found in install.sh"
+
+    env = os.environ.copy()
+    env["HOME"] = str(fake_home)
+    env["PATH"] = "/usr/bin:/bin:/opt/homebrew/bin:./relative_ignored"
+    proc = subprocess.run(
+        ["bash", "-c", "\n".join(func_lines) + "\nbuild_worker_path"],
+        env=env,
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    entries = proc.stdout.strip().split(":")
+    assert len(entries) == len(set(entries)), f"Duplicate PATH entries: {entries}"
+    assert "./relative_ignored" not in entries
+    assert str(fake_home / "Library" / "pnpm" / "bin") in entries
+    assert str(fake_home / ".local" / "bin") in entries
+    assert "/opt/homebrew/bin" in entries
+    if Path("/bin/zsh").exists():
+        assert "/custom/zsh/bin" in entries
+
+
