@@ -107,10 +107,12 @@ DEFAULT_STARTUP_RETRY_MAX = 2
 DEFAULT_STARTUP_RETRY_DELAY = 3.0
 DEFAULT_CAPABILITIES_INTERVAL = 600.0
 DEFAULT_HEARTBEAT_INTERVAL = 20.0
-DEFAULT_PRUNE_INTERVAL = 86400.0
+DEFAULT_PRUNE_INTERVAL = 21600.0
+DEFAULT_PRUNE_EVERY_N_TASKS = 100
 DEFAULT_RETENTION_DAYS = 7
 DEFAULT_RETENTION_MIN = 50
 DEFAULT_RETENTION_MAX = 500
+DEFAULT_TASK_LOG_MAX_BYTES = 2 * 1024 * 1024
 DEFAULT_SHELL_NOTIFY_THRESHOLD_SECONDS = 60.0
 MAX_SUMMARY_CHARS = 4000
 MAX_GIT_DIFF_CHARS = 600
@@ -141,9 +143,11 @@ class WorkerConfig:
     capabilities_interval: float = DEFAULT_CAPABILITIES_INTERVAL
     heartbeat_interval: float = DEFAULT_HEARTBEAT_INTERVAL
     prune_interval: float = DEFAULT_PRUNE_INTERVAL
+    prune_every_n_tasks: int = DEFAULT_PRUNE_EVERY_N_TASKS
     retention_days: int = DEFAULT_RETENTION_DAYS
     retention_min: int = DEFAULT_RETENTION_MIN
     retention_max: int = DEFAULT_RETENTION_MAX
+    task_log_max_bytes: int = DEFAULT_TASK_LOG_MAX_BYTES
 
     @classmethod
     def from_env(cls) -> "WorkerConfig":
@@ -174,9 +178,21 @@ class WorkerConfig:
                 30.0,
                 float(os.environ.get("AGY_CAPABILITIES_INTERVAL", str(DEFAULT_CAPABILITIES_INTERVAL))),
             ),
+            prune_interval=max(
+                60.0,
+                float(os.environ.get("AGY_PRUNE_INTERVAL", str(DEFAULT_PRUNE_INTERVAL))),
+            ),
+            prune_every_n_tasks=max(
+                0,
+                int(os.environ.get("AGY_PRUNE_EVERY_N_TASKS", str(DEFAULT_PRUNE_EVERY_N_TASKS))),
+            ),
             retention_days=max(0, int(os.environ.get("AGY_RETENTION_DAYS", str(DEFAULT_RETENTION_DAYS)))),
             retention_min=max(0, int(os.environ.get("AGY_RETENTION_MIN", str(DEFAULT_RETENTION_MIN)))),
             retention_max=max(0, int(os.environ.get("AGY_RETENTION_MAX", str(DEFAULT_RETENTION_MAX)))),
+            task_log_max_bytes=max(
+                0,
+                int(os.environ.get("AGY_TASK_LOG_MAX_BYTES", str(DEFAULT_TASK_LOG_MAX_BYTES))),
+            ),
         )
 
 
@@ -222,6 +238,35 @@ def truncate_tail_summary(text: str, max_chars: int = MAX_SUMMARY_CHARS) -> str:
     prefix = "...[truncated; showing tail; see log_path for full output]\n"
     budget = max(0, max_chars - len(prefix))
     return prefix + cleaned[-budget:].lstrip()
+
+
+def format_shell_summary(header: str | None, output: str, max_chars: int = MAX_SUMMARY_CHARS) -> str:
+    """Preserve a leading status/error header while keeping the trailing shell output."""
+    if not header:
+        return truncate_tail_summary(output, max_chars)
+    clean_header = header.strip()
+    clean_out = output.strip()
+    if not clean_out:
+        return truncate_summary(clean_header, max_chars)
+    combined = f"{clean_header}\n{clean_out}"
+    if len(combined) <= max_chars:
+        return combined
+    tail_budget = max_chars - len(clean_header) - 1
+    if tail_budget < 120:
+        return truncate_tail_summary(combined, max_chars)
+    return f"{clean_header}\n{truncate_tail_summary(clean_out, tail_budget)}"
+
+
+def finished_task_log_level(kind: str, status: str, exit_code: int | None) -> int:
+    """Return WARNING for timeouts, internal/signal failures, or agy failures; INFO for routine shell non-zero exits."""
+    if exit_code == 124:
+        return logging.WARNING
+    if status == "failed":
+        if kind != "shell":
+            return logging.WARNING
+        if exit_code is None or exit_code < 0:
+            return logging.WARNING
+    return logging.INFO
 
 
 def _extract_conversation_id(obj: Any) -> str | None:
@@ -866,6 +911,7 @@ class AgyBusWorker:
         self._last_capabilities_ts = 0.0
         self._last_heartbeat_ts = 0.0
         self._last_prune_ts = 0.0
+        self._tasks_since_prune = 0
 
     def stop(self) -> None:
         """Signal the polling loop to stop claiming new tasks."""
@@ -902,9 +948,15 @@ class AgyBusWorker:
 
     def _prune_if_needed(self) -> None:
         now_mono = time.monotonic()
-        if now_mono - self._last_prune_ts < self.config.prune_interval:
+        with self._lock:
+            tasks_since = self._tasks_since_prune
+        interval_due = (now_mono - self._last_prune_ts) >= self.config.prune_interval
+        count_due = self.config.prune_every_n_tasks > 0 and tasks_since >= self.config.prune_every_n_tasks
+        if not interval_due and not count_due:
             return
         self._last_prune_ts = now_mono
+        with self._lock:
+            self._tasks_since_prune = 0
         try:
             res = db.prune_tasks(
                 keep_days=self.config.retention_days,
@@ -985,15 +1037,39 @@ class AgyBusWorker:
         log_fh: IO[str] | None = None
         log_lock = threading.Lock()
         log_at_line_start = True
+        log_bytes_written = 0
+        log_truncated = False
+        log_omitted_lines = 0
+        log_max_bytes = self.config.task_log_max_bytes
 
-        def _append_log(line: str) -> None:
-            nonlocal log_at_line_start
+        def _append_log(line: str, *, force: bool = False) -> None:
+            nonlocal log_at_line_start, log_bytes_written, log_truncated, log_omitted_lines
             if log_fh is None or not line:
                 return
             with log_lock:
                 # Streamed text deltas leave lines open; start tool/stderr lines on a fresh line.
                 if not log_at_line_start and line.startswith(("→", "✗", "[")):
                     line = "\n" + line
+                if not force and log_max_bytes > 0:
+                    if log_truncated:
+                        log_omitted_lines += 1
+                        return
+                    line_bytes = len(line.encode("utf-8", errors="replace"))
+                    if log_bytes_written + line_bytes > log_max_bytes:
+                        log_truncated = True
+                        log_omitted_lines += 1
+                        marker = (
+                            f"\n...[log output truncated at {log_max_bytes} bytes; "
+                            "remaining stream omitted from disk]\n"
+                        )
+                        try:
+                            log_fh.write(marker)
+                            log_fh.flush()
+                        except OSError:
+                            pass
+                        log_at_line_start = True
+                        return
+                    log_bytes_written += line_bytes
                 try:
                     log_fh.write(line)
                     log_fh.flush()
@@ -1117,7 +1193,8 @@ class AgyBusWorker:
                                 effective_root_idle_timeout,
                             )
                             _append_log(
-                                f"\n[root-idle-guard] root agent stayed idle waiting for background task(s) for {effective_root_idle_timeout}s; terminating process group...\n"
+                                f"\n[root-idle-guard] root agent stayed idle waiting for background task(s) for {effective_root_idle_timeout}s; terminating process group...\n",
+                                force=True,
                             )
                             _terminate_process_tree(proc)
                             break
@@ -1162,7 +1239,8 @@ class AgyBusWorker:
                                 self.config.startup_retry_delay,
                             )
                             _append_log(
-                                f"\n[retry] transient startup error (0 tokens); retrying attempt {attempt + 2}/{max_attempts} in {self.config.startup_retry_delay:.1f}s...\n"
+                                f"\n[retry] transient startup error (0 tokens); retrying attempt {attempt + 2}/{max_attempts} in {self.config.startup_retry_delay:.1f}s...\n",
+                                force=True,
                             )
                             sleep_deadline = time.monotonic() + self.config.startup_retry_delay
                             while time.monotonic() < sleep_deadline:
@@ -1184,25 +1262,25 @@ class AgyBusWorker:
                         status = "cancelled"
                         exit_code = proc_rc if proc_rc is not None else -15
                         note = "Command cancelled by user while running."
-                        summary = truncate_tail_summary(f"{note}\n{shell_output}")
+                        summary = format_shell_summary(note, shell_output)
                     elif timed_out:
                         status = "failed"
                         exit_code = 124
                         note = f"Command timed out after {effective_timeout}s."
-                        summary = truncate_tail_summary(f"{note}\n{shell_output}")
+                        summary = format_shell_summary(note, shell_output)
                     elif idle_timed_out:
                         status = "failed"
                         exit_code = 124
                         note = f"Command stalled with no output for {effective_idle_timeout}s."
-                        summary = truncate_tail_summary(f"{note}\n{shell_output}")
+                        summary = format_shell_summary(note, shell_output)
                     else:
                         exit_code = proc_rc
                         if exit_code == 0:
                             status = "done"
-                            summary = truncate_tail_summary(shell_output)
+                            summary = format_shell_summary(None, shell_output)
                         else:
                             status = "failed"
-                            summary = truncate_tail_summary(f"Command exited with code {exit_code}.\n{shell_output}")
+                            summary = format_shell_summary(f"Command exited with code {exit_code}.", shell_output)
                 else:
                     token_usage, denied_actions = parse_run_stats(stdout)
 
@@ -1289,6 +1367,10 @@ class AgyBusWorker:
                 ]
                 if note:
                     footer_lines.append(f"note: {note}")
+                if log_truncated:
+                    footer_lines.append(
+                        f"log_truncated: true (max_bytes={log_max_bytes}, omitted_lines={log_omitted_lines})"
+                    )
                 if token_usage:
                     footer_lines.append(f"token_usage: {json.dumps(token_usage, ensure_ascii=False)}")
                 if denied_actions:
@@ -1296,7 +1378,7 @@ class AgyBusWorker:
                 if git_diff_stat:
                     footer_lines.extend(["", "--- GIT DIFF STAT ---", git_diff_stat])
                 footer_lines.append("")
-                _append_log("\n".join(footer_lines))
+                _append_log("\n".join(footer_lines), force=True)
                 try:
                     log_fh.close()
                 except OSError:
@@ -1324,11 +1406,13 @@ class AgyBusWorker:
             with self._lock:
                 if not is_readonly_shell:
                     self._busy_cwds.discard(canonical_cwd)
+                self._tasks_since_prune += 1
                 active_agy = len(self._active_agy_futures)
                 active_shell = len(self._active_shell_futures)
 
-            log_fn = logger.warning if (status == "failed" or exit_code == 124) else logger.info
-            log_fn(
+            log_level = finished_task_log_level(kind, status, exit_code)
+            logger.log(
+                log_level,
                 "Finished task %s kind=%s status=%s exit_code=%s queue_ms=%d run_s=%.2f "
                 "truncated=%d diff_stat=%d notify=%d active_agy=%d/%d active_shell=%d/%d",
                 task_id,

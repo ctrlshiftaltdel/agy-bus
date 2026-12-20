@@ -1419,6 +1419,8 @@ def test_summary_limit_committed_git_diff_stat_and_observability(
     assert len(notified) == 1
     assert t_agy_ok["task_id"] in notified[0][1]
 
+    # Routine shell non-zero exit (exit=2) logs at INFO rather than WARNING to avoid alert noise
+    info_msgs = [r.getMessage() for r in caplog.records if r.levelno == logging.INFO]
     warn_msgs = [r.getMessage() for r in caplog.records if r.levelno == logging.WARNING]
     assert any(
         t_shell_fail["task_id"] in m
@@ -1426,8 +1428,9 @@ def test_summary_limit_committed_git_diff_stat_and_observability(
         and "run_s=" in m
         and "truncated=" in m
         and "active_shell=" in m
-        for m in warn_msgs
+        for m in info_msgs
     )
+    assert not any(t_shell_fail["task_id"] in m for m in warn_msgs)
 
     # 3. MCP logging uses RotatingFileHandler
     monkeypatch.setenv("AGY_BUS_DIR", str(bus_dir))
@@ -2213,5 +2216,196 @@ def test_install_sh_build_worker_path_and_plist_template(tmp_path: Path) -> None
     assert "/opt/homebrew/bin" in entries
     if Path("/bin/zsh").exists():
         assert "/custom/zsh/bin" in entries
+
+
+def test_wait_pr_ci_multi_pr_and_default_max_polls(tmp_path: Path) -> None:
+    script_path = Path(__file__).resolve().parents[1] / "scripts" / "wait_pr_ci.sh"
+    script_text = script_path.read_text(encoding="utf-8")
+    assert "MAX_POLLS=36" in script_text
+
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    state_file = tmp_path / "gh_multi_state.json"
+    mock_gh = bin_dir / "gh"
+    mock_gh.write_text(
+        "#!/usr/bin/env python3\n"
+        "import json, os, sys\n"
+        "from pathlib import Path\n"
+        "mode = os.environ['MOCK_GH_MODE']\n"
+        "sf = Path(os.environ['MOCK_GH_STATE'])\n"
+        "pr = sys.argv[3]\n"
+        "counts = json.loads(sf.read_text()) if sf.exists() else {}\n"
+        "counts[pr] = counts.get(pr, 0) + 1\n"
+        "sf.write_text(json.dumps(counts))\n"
+        "if mode == 'multi_pass':\n"
+        "    # PR 601 passes on poll 1; PR 602 passes on poll 2 (PR 601 must not be re-polled)\n"
+        "    if pr == '601':\n"
+        "        print(json.dumps([{'name': 'ci', 'bucket': 'pass', 'state': 'SUCCESS'}]))\n"
+        "        sys.exit(0)\n"
+        "    if counts[pr] == 1:\n"
+        "        print(json.dumps([{'name': 'ci', 'bucket': 'pending', 'state': 'IN_PROGRESS'}]))\n"
+        "        sys.exit(8)\n"
+        "    print(json.dumps([{'name': 'ci', 'bucket': 'pass', 'state': 'SUCCESS'}]))\n"
+        "    sys.exit(0)\n"
+        "if mode == 'multi_fail_fast':\n"
+        "    if pr == '601':\n"
+        "        print(json.dumps([{'name': 'ci', 'bucket': 'pending', 'state': 'IN_PROGRESS'}]))\n"
+        "        sys.exit(8)\n"
+        "    print(json.dumps([{'name': 'build', 'bucket': 'fail', 'state': 'FAILURE'}]))\n"
+        "    sys.exit(1)\n"
+        "if mode == 'multi_timeout':\n"
+        "    print(json.dumps([{'name': 'e2e', 'bucket': 'pending', 'state': 'IN_PROGRESS'}]))\n"
+        "    sys.exit(8)\n",
+        encoding="utf-8",
+    )
+    mock_gh.chmod(0o755)
+
+    base_env = os.environ.copy()
+    base_env["PATH"] = f"{bin_dir}:{base_env.get('PATH', '')}"
+    base_env["MOCK_GH_STATE"] = str(state_file)
+
+    # Multi-PR pass with comma + positional args, skipping already-passed PR on poll 2
+    state_file.unlink(missing_ok=True)
+    r_pass = subprocess.run(
+        [str(script_path), "601,602", "--interval", "0", "--max-polls", "3"],
+        env={**base_env, "MOCK_GH_MODE": "multi_pass"},
+        capture_output=True,
+        text=True,
+    )
+    assert r_pass.returncode == 0, r_pass.stdout + r_pass.stderr
+    assert "ALL PASS: PR #601 #602" in r_pass.stdout
+    counts = json.loads(state_file.read_text())
+    assert counts == {"601": 1, "602": 2}
+
+    # Multi-PR fail-fast exits immediately with failing PR tag
+    state_file.unlink(missing_ok=True)
+    r_fail = subprocess.run(
+        [str(script_path), "601", "602", "--interval", "0", "--max-polls", "5"],
+        env={**base_env, "MOCK_GH_MODE": "multi_fail_fast"},
+        capture_output=True,
+        text=True,
+    )
+    assert r_fail.returncode == 1
+    assert "FAILED checks (PR #602):" in r_fail.stdout
+
+    # Multi-PR timeout reports remaining pending summary on stderr
+    state_file.unlink(missing_ok=True)
+    r_to = subprocess.run(
+        [str(script_path), "--pr", "601", "--pr", "602", "--interval", "0", "--max-polls", "2"],
+        env={**base_env, "MOCK_GH_MODE": "multi_timeout"},
+        capture_output=True,
+        text=True,
+    )
+    assert r_to.returncode == 124
+    assert "PR #601: e2e" in r_to.stderr and "PR #602: e2e" in r_to.stderr
+
+
+def test_task_log_size_circuit_breaker_and_shell_summary_header(tmp_path: Path) -> None:
+    from agy_bus.worker import format_shell_summary
+
+    # 1. format_shell_summary keeps leading header + trailing error stack when truncated
+    noisy_out = ("ok line\n" * 1000) + "FATAL: root cause at line 99"
+    summary = format_shell_summary("Command exited with code 101.", noisy_out, max_chars=300)
+    assert len(summary) <= 300
+    assert summary.startswith("Command exited with code 101.\n")
+    assert "...[truncated; showing tail;" in summary
+    assert "FATAL: root cause at line 99" in summary
+
+    # 2. Per-task log size circuit breaker caps stream output while keeping RESULT footer
+    bus_dir = tmp_path / "bus_log_cap"
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    db.init_db(bus_dir)
+
+    t = db.enqueue_task(
+        prompt=f"{sys.executable} -c \"for i in range(400): print('X' * 40, i)\"",
+        cwd=str(repo),
+        mode="plan",
+        kind="shell",
+        bus_dir=bus_dir,
+    )
+    worker = AgyBusWorker(
+        WorkerConfig(
+            bus_dir=bus_dir,
+            poll_interval=0.05,
+            task_log_max_bytes=1024,
+            notify=False,
+        )
+    )
+    claimed = db.claim_next_task(bus_dir=bus_dir)
+    assert claimed is not None
+    worker.execute_task(claimed)
+
+    done = db.get_task(t["task_id"], bus_dir=bus_dir)
+    assert done is not None and done["status"] == "done"
+    log_path = Path(done["log_path"])
+    log_text = log_path.read_text(encoding="utf-8")
+    assert "...[log output truncated at 1024 bytes;" in log_text
+    assert "--- RESULT ---" in log_text
+    assert "log_truncated: true (max_bytes=1024, omitted_lines=" in log_text
+    assert log_path.stat().st_size < 4096
+
+
+def test_finished_task_log_level_and_prune_triggers(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import logging
+    from agy_bus.worker import (
+        DEFAULT_PRUNE_EVERY_N_TASKS,
+        DEFAULT_PRUNE_INTERVAL,
+        finished_task_log_level,
+    )
+
+    # 1. Log level classification matrix
+    assert finished_task_log_level("shell", "done", 0) == logging.INFO
+    assert finished_task_log_level("shell", "failed", 1) == logging.INFO
+    assert finished_task_log_level("shell", "failed", 101) == logging.INFO
+    assert finished_task_log_level("shell", "failed", 8) == logging.INFO
+    assert finished_task_log_level("shell", "cancelled", -15) == logging.INFO
+    assert finished_task_log_level("shell", "failed", 124) == logging.WARNING
+    assert finished_task_log_level("shell", "failed", -1) == logging.WARNING
+    assert finished_task_log_level("agy", "failed", 1) == logging.WARNING
+    assert finished_task_log_level("agy", "done", 0) == logging.INFO
+
+    # 2. Prune defaults & count-based trigger before interval elapses
+    assert DEFAULT_PRUNE_INTERVAL == 21600.0
+    assert DEFAULT_PRUNE_EVERY_N_TASKS == 100
+    monkeypatch.setenv("AGY_PRUNE_INTERVAL", "3600")
+    monkeypatch.setenv("AGY_PRUNE_EVERY_N_TASKS", "50")
+    monkeypatch.setenv("AGY_TASK_LOG_MAX_BYTES", "1048576")
+    cfg_env = WorkerConfig.from_env()
+    assert cfg_env.prune_interval == 3600.0
+    assert cfg_env.prune_every_n_tasks == 50
+    assert cfg_env.task_log_max_bytes == 1048576
+
+    bus_dir = tmp_path / "bus_prune_count"
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    db.init_db(bus_dir)
+    for i in range(4):
+        t = db.enqueue_task(prompt=f"echo {i}", cwd=str(repo), kind="shell", bus_dir=bus_dir)
+        db.complete_task(t["task_id"], "done", 0, "ok", bus_dir=bus_dir)
+
+    worker = AgyBusWorker(
+        WorkerConfig(
+            bus_dir=bus_dir,
+            prune_interval=99999.0,
+            prune_every_n_tasks=2,
+            retention_days=7,
+            retention_min=1,
+            retention_max=2,
+            notify=False,
+        )
+    )
+    worker._last_prune_ts = time.monotonic()
+    worker._tasks_since_prune = 1
+    worker._prune_if_needed()
+    assert len(db.list_tasks(limit=10, bus_dir=bus_dir)) == 4
+
+    worker._tasks_since_prune = 2
+    worker._prune_if_needed()
+    assert len(db.list_tasks(limit=10, bus_dir=bus_dir)) == 2
+    assert worker._tasks_since_prune == 0
 
 
