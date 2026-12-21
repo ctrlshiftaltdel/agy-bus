@@ -229,13 +229,20 @@ class BoundedStreamBuffer:
             return (bytes(self._head) + bytes(self._tail)).decode("utf-8", errors="replace")
         head_raw = bytes(self._head)
         end = len(head_raw)
-        while end > 0 and (head_raw[end - 1] & 0xC0) == 0x80:
-            end -= 1
-        if end > 0 and (head_raw[end - 1] & 0x80) != 0:
-            lead = head_raw[end - 1]
-            expected = 4 if (lead & 0xF8) == 0xF0 else (3 if (lead & 0xF0) == 0xE0 else (2 if (lead & 0xE0) == 0xC0 else 1))
-            if len(head_raw) - (end - 1) < expected:
-                end -= 1
+        pos = end
+        while pos > 0 and (head_raw[pos - 1] & 0xC0) == 0x80:
+            pos -= 1
+        if pos > 0 and (head_raw[pos - 1] & 0x80) != 0:
+            lead = head_raw[pos - 1]
+            expected = (
+                4
+                if (lead & 0xF8) == 0xF0
+                else (3 if (lead & 0xF0) == 0xE0 else (2 if (lead & 0xE0) == 0xC0 else 1))
+            )
+            if len(head_raw) - (pos - 1) < expected:
+                end = pos - 1
+        elif pos < end:
+            end = pos
         head_text = head_raw[:end].decode("utf-8", errors="replace")
         tail_raw = bytes(self._tail)
         idx = 0
@@ -1075,27 +1082,75 @@ def collect_agy_capabilities(config: WorkerConfig, started_at: str) -> dict[str,
     }
 
 
-def _get_git_head(cwd: str) -> str | None:
-    """Return current HEAD commit SHA if cwd is inside a git repository, else None."""
+def _run_git_probe(
+    args: list[str],
+    *,
+    cwd: str,
+    effective_policy: str = "host",
+    project_root: str | Path | None = None,
+    task_tmp_dir: str | Path | None = None,
+    bus_dir: str | Path | None = None,
+    isolation_config: isolation.IsolationConfig | None = None,
+) -> subprocess.CompletedProcess[str] | None:
+    """Run a hardened read-only git probe, wrapped in readonly isolation for restricted tasks."""
     git_bin = shutil.which("git")
     if not git_bin or not Path(cwd).is_dir():
         return None
+    cmd = [git_bin, "-c", "core.fsmonitor=false", "-c", "core.hooksPath=/dev/null", *args]
+    git_env = {**os.environ, "GIT_OPTIONAL_LOCKS": "0"}
+    if effective_policy in ("readonly", "workspace"):
+        if project_root is None or task_tmp_dir is None or bus_dir is None or isolation_config is None:
+            return None
+        git_env["TMPDIR"] = str(task_tmp_dir)
+        try:
+            cmd, _ = isolation.wrap_command_with_isolation(
+                cmd,
+                policy="readonly",
+                project_root=project_root,
+                task_tmp_dir=task_tmp_dir,
+                bus_dir=bus_dir,
+                config=isolation_config,
+                extra_deny_dirs=(Path(__file__).resolve().parents[2],),
+            )
+        except isolation.IsolationError:
+            return None
     try:
-        proc = subprocess.run(
-            [git_bin, "rev-parse", "HEAD"],
+        return subprocess.run(
+            cmd,
             cwd=cwd,
-            env={**os.environ, "GIT_OPTIONAL_LOCKS": "0"},
+            env=git_env,
             capture_output=True,
             text=True,
             timeout=3,
             check=False,
         )
-        if proc.returncode == 0:
-            sha = (proc.stdout or "").strip()
-            return sha or None
-        return None
     except Exception:
         return None
+
+
+def _get_git_head(
+    cwd: str,
+    *,
+    effective_policy: str = "host",
+    project_root: str | Path | None = None,
+    task_tmp_dir: str | Path | None = None,
+    bus_dir: str | Path | None = None,
+    isolation_config: isolation.IsolationConfig | None = None,
+) -> str | None:
+    """Return current HEAD commit SHA if cwd is inside a git repository, else None."""
+    proc = _run_git_probe(
+        ["rev-parse", "HEAD"],
+        cwd=cwd,
+        effective_policy=effective_policy,
+        project_root=project_root,
+        task_tmp_dir=task_tmp_dir,
+        bus_dir=bus_dir,
+        isolation_config=isolation_config,
+    )
+    if proc is not None and proc.returncode == 0:
+        sha = (proc.stdout or "").strip()
+        return sha or None
+    return None
 
 
 def _compute_queue_wait_ms(created_at: str | None, started_at: str | None) -> int:
@@ -1114,59 +1169,50 @@ def _compute_queue_wait_ms(created_at: str | None, started_at: str | None) -> in
         return -1
 
 
-def collect_git_diff_stat(cwd: str, start_head: str | None = None) -> str | None:
+def collect_git_diff_stat(
+    cwd: str,
+    start_head: str | None = None,
+    *,
+    effective_policy: str = "host",
+    project_root: str | Path | None = None,
+    task_tmp_dir: str | Path | None = None,
+    bus_dir: str | Path | None = None,
+    isolation_config: isolation.IsolationConfig | None = None,
+) -> str | None:
     """Collect a compact git status + diff stat snapshot (or committed delta if HEAD advanced)."""
-    git_bin = shutil.which("git")
-    if not git_bin or not Path(cwd).is_dir():
+    probe_kwargs: dict[str, Any] = {
+        "cwd": cwd,
+        "effective_policy": effective_policy,
+        "project_root": project_root,
+        "task_tmp_dir": task_tmp_dir,
+        "bus_dir": bus_dir,
+        "isolation_config": isolation_config,
+    }
+    status_proc = _run_git_probe(["status", "--short"], **probe_kwargs)
+    if status_proc is None or status_proc.returncode != 0:
         return None
-    git_env = {**os.environ, "GIT_OPTIONAL_LOCKS": "0"}
-    try:
-        status_proc = subprocess.run(
-            [git_bin, "status", "--short"],
-            cwd=cwd,
-            env=git_env,
-            capture_output=True,
-            text=True,
-            timeout=3,
-            check=False,
-        )
-        if status_proc.returncode != 0:
-            return None
-        diff_proc = subprocess.run(
-            [git_bin, "diff", "--stat"],
-            cwd=cwd,
-            env=git_env,
-            capture_output=True,
-            text=True,
-            timeout=3,
-            check=False,
-        )
-        parts: list[str] = []
-        status_out = (status_proc.stdout or "").strip()
-        diff_out = (diff_proc.stdout or "").strip() if diff_proc.returncode == 0 else ""
-        if status_out:
-            parts.append(status_out)
-        if diff_out:
-            parts.append(diff_out)
-        if not parts and start_head:
-            cur_head = _get_git_head(cwd)
-            if cur_head and cur_head != start_head:
-                commit_diff = subprocess.run(
-                    [git_bin, "diff", "--stat", f"{start_head}..{cur_head}"],
-                    cwd=cwd,
-                    capture_output=True,
-                    text=True,
-                    timeout=3,
-                    check=False,
-                )
-                commit_out = (commit_diff.stdout or "").strip() if commit_diff.returncode == 0 else ""
-                if commit_out:
-                    parts.append(f"commits {start_head[:7]}..{cur_head[:7]}:\n{commit_out}")
-        if not parts:
-            return None
-        return truncate_git_diff_stat("\n\n".join(parts), MAX_GIT_DIFF_CHARS)
-    except Exception:
+    diff_proc = _run_git_probe(["diff", "--stat"], **probe_kwargs)
+    parts: list[str] = []
+    status_out = (status_proc.stdout or "").strip()
+    diff_out = (diff_proc.stdout or "").strip() if (diff_proc is not None and diff_proc.returncode == 0) else ""
+    if status_out:
+        parts.append(status_out)
+    if diff_out:
+        parts.append(diff_out)
+    if not parts and start_head:
+        cur_head = _get_git_head(**probe_kwargs)
+        if cur_head and cur_head != start_head:
+            commit_diff = _run_git_probe(["diff", "--stat", f"{start_head}..{cur_head}"], **probe_kwargs)
+            commit_out = (
+                (commit_diff.stdout or "").strip()
+                if (commit_diff is not None and commit_diff.returncode == 0)
+                else ""
+            )
+            if commit_out:
+                parts.append(f"commits {start_head[:7]}..{cur_head[:7]}:\n{commit_out}")
+    if not parts:
         return None
+    return truncate_git_diff_stat("\n\n".join(parts), MAX_GIT_DIFF_CHARS)
 
 
 def _terminate_process_tree(proc: subprocess.Popen[str], grace_seconds: float = 3.0) -> None:
@@ -1360,7 +1406,7 @@ class AgyBusWorker:
         )
         exec_start_mono = time.monotonic()
         queue_ms = _compute_queue_wait_ms(task.get("created_at"), task.get("started_at"))
-        start_git_head = _get_git_head(cwd) if (not is_shell and task.get("mode") != "plan") else None
+        start_git_head: str | None = None
 
         logger.info(
             "Starting task %s kind=%s in %s (timeout=%ds queue_ms=%d)",
@@ -1382,7 +1428,11 @@ class AgyBusWorker:
         stderr_chunks: list[str] = []
         note: str | None = None
         cmd: list[str] = []
+        project_root: str | None = None
+        effective_policy: str | None = None
         task_tmp_dir: Path | None = None
+        task_tmp_identity: tuple[int, int] | None = None
+        task_id_valid = db.is_valid_task_id(task_id)
         log_fh: IO[str] | None = None
         log_lock = threading.Lock()
         log_at_line_start = True
@@ -1426,6 +1476,8 @@ class AgyBusWorker:
                     pass
                 log_at_line_start = line.endswith("\n")
         try:
+            if not task_id_valid:
+                raise isolation.IsolationError(f"Refusing invalid task_id: {task_id!r}")
             if is_shell:
                 cmd = build_shell_command(
                     task,
@@ -1454,6 +1506,12 @@ class AgyBusWorker:
                     task.get("write_policy"),
                     project_root,
                     self.config.isolation,
+                    cwd=cwd,
+                )
+                db.set_task_effective_write_policy(
+                    task_id,
+                    effective_policy,
+                    bus_dir=self.config.bus_dir,
                 )
                 task_env, env_notices = build_task_env(cwd, self.config)
                 for env_notice in env_notices:
@@ -1462,8 +1520,11 @@ class AgyBusWorker:
 
                 launch_cmd = cmd
                 if effective_policy in ("readonly", "workspace"):
-                    task_tmp_dir = self.config.bus_dir.resolve() / "task_tmp" / task_id
-                    task_tmp_dir.mkdir(parents=True, exist_ok=True)
+                    isolation.check_isolation_backend_ready(effective_policy, self.config.isolation)
+                    task_tmp_dir, task_tmp_identity = isolation.create_private_task_tmp(
+                        self.config.bus_dir,
+                        task_id,
+                    )
                     task_env["TMPDIR"] = str(task_tmp_dir)
                     task_env["GOTMPDIR"] = str(task_tmp_dir)
                     if effective_policy == "readonly":
@@ -1485,6 +1546,16 @@ class AgyBusWorker:
                     _append_log(
                         f"[isolation] policy={effective_policy} project_root={project_root} task_tmp={task_tmp_dir}\n",
                         force=True,
+                    )
+
+                if not is_shell and task.get("mode") != "plan":
+                    start_git_head = _get_git_head(
+                        cwd,
+                        effective_policy=effective_policy,
+                        project_root=project_root,
+                        task_tmp_dir=task_tmp_dir,
+                        bus_dir=self.config.bus_dir,
+                        isolation_config=self.config.isolation,
                     )
 
                 max_attempts = 1 if is_shell else 1 + max(0, self.config.startup_retry_max)
@@ -1740,6 +1811,17 @@ class AgyBusWorker:
                 else:
                     token_usage, denied_actions = parse_run_stats(stdout)
 
+                    def _collect_diff() -> str | None:
+                        return collect_git_diff_stat(
+                            cwd,
+                            start_head=start_git_head,
+                            effective_policy=effective_policy or "host",
+                            project_root=project_root,
+                            task_tmp_dir=task_tmp_dir,
+                            bus_dir=self.config.bus_dir,
+                            isolation_config=self.config.isolation,
+                        )
+
                     if cancelled_by_user:
                         status = "cancelled"
                         exit_code = proc_rc if proc_rc is not None else -15
@@ -1750,7 +1832,7 @@ class AgyBusWorker:
                             log_truncated=log_truncated,
                         )
                         if task.get("mode") != "plan":
-                            git_diff_stat = collect_git_diff_stat(cwd, start_head=start_git_head)
+                            git_diff_stat = _collect_diff()
                     elif root_idle_timed_out:
                         status = "failed"
                         exit_code = 124
@@ -1764,7 +1846,7 @@ class AgyBusWorker:
                             log_truncated=log_truncated,
                         )
                         if task.get("mode") != "plan":
-                            git_diff_stat = collect_git_diff_stat(cwd, start_head=start_git_head)
+                            git_diff_stat = _collect_diff()
                     elif timed_out:
                         status = "failed"
                         exit_code = 124
@@ -1775,7 +1857,7 @@ class AgyBusWorker:
                             log_truncated=log_truncated,
                         )
                         if task.get("mode") != "plan":
-                            git_diff_stat = collect_git_diff_stat(cwd, start_head=start_git_head)
+                            git_diff_stat = _collect_diff()
                     elif idle_timed_out:
                         status = "failed"
                         exit_code = 124
@@ -1786,7 +1868,7 @@ class AgyBusWorker:
                             log_truncated=log_truncated,
                         )
                         if task.get("mode") != "plan":
-                            git_diff_stat = collect_git_diff_stat(cwd, start_head=start_git_head)
+                            git_diff_stat = _collect_diff()
                     else:
                         exit_code = proc_rc
                         if exit_code == 0:
@@ -1805,7 +1887,7 @@ class AgyBusWorker:
                                     log_truncated=log_truncated,
                                 )
                             if task.get("mode") != "plan":
-                                git_diff_stat = collect_git_diff_stat(cwd, start_head=start_git_head)
+                                git_diff_stat = _collect_diff()
                         else:
                             conv_id, parsed_summary = parse_agy_output(stdout, stderr, prefer_error=True)
                             status = "failed"
@@ -1837,12 +1919,13 @@ class AgyBusWorker:
             note = f"Failed to launch agy: {exc}"
             summary = truncate_summary(note)
         finally:
-            if task_tmp_dir is not None:
-                try:
-                    shutil.rmtree(task_tmp_dir, ignore_errors=True)
-                except OSError:
-                    pass
-            if log_fh is None:
+            if task_tmp_identity is not None:
+                isolation.cleanup_private_task_tmp(
+                    self.config.bus_dir,
+                    task_id,
+                    task_tmp_identity,
+                )
+            if log_fh is None and task_id_valid:
                 log_fh = self._open_log_file(log_path, task, cmd)
             if log_fh is not None:
                 footer_lines = [
@@ -1852,6 +1935,8 @@ class AgyBusWorker:
                     f"status: {status}",
                     f"exit_code: {exit_code}",
                 ]
+                if effective_policy:
+                    footer_lines.append(f"effective_write_policy: {effective_policy}")
                 if note:
                     footer_lines.append(f"note: {note}")
                 if log_truncated:
@@ -1881,6 +1966,7 @@ class AgyBusWorker:
                     git_diff_stat=git_diff_stat,
                     token_usage=token_usage,
                     denied_actions=denied_actions or None,
+                    effective_write_policy=effective_policy,
                     bus_dir=self.config.bus_dir,
                 )
                 if not completed:
@@ -1984,6 +2070,7 @@ class AgyBusWorker:
 
     def run_forever(self) -> None:
         """Acquire single-worker lock, recover stale tasks, publish capabilities, and poll until stop()."""
+        isolation.validate_config(self.config.isolation)
         instance_lock = WorkerInstanceLock(self.config.bus_dir)
         instance_lock.acquire()
         try:
@@ -2047,7 +2134,7 @@ def main() -> None:
         signal.signal(signal.SIGTERM, _handle_signal)
     try:
         worker.run_forever()
-    except WorkerLockError as exc:
+    except (WorkerLockError, isolation.IsolationError) as exc:
         logger.error("%s", exc)
         sys.exit(2)
 

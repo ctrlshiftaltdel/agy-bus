@@ -272,7 +272,7 @@ _SAFE_READONLY_BINS = frozenset(
         "ls", "ll", "pwd", "cat", "head", "tail", "wc",
         "grep", "egrep", "fgrep", "ps", "which", "type",
         "stat", "file", "du", "df", "uname", "date", "printenv",
-        "echo", "printf", "true", "false", "uniq", "cut", "tr",
+        "echo", "printf", "true", "false", "cut", "tr",
         "basename", "dirname", "realpath", "readlink", "id", "whoami", "hostname",
     }
 )
@@ -439,6 +439,48 @@ def _is_readonly_segment(segment: str) -> tuple[bool, str | None]:
         if not args or all(tok in ("-0", "--null") for tok in args):
             return True, None
         return False, "env with arguments may execute another command"
+    if cmd == "uniq":
+        positional = 0
+        idx = 0
+        after_dashdash = False
+        while idx < len(args):
+            tok = args[idx]
+            if after_dashdash:
+                positional += 1
+                idx += 1
+                continue
+            if tok == "--":
+                after_dashdash = True
+                idx += 1
+                continue
+            if tok in ("-f", "-s", "-w", "--skip-fields", "--skip-chars", "--check-chars"):
+                if idx + 1 >= len(args):
+                    return False, f"uniq option {tok} is missing its argument"
+                idx += 2
+                continue
+            if tok.startswith(("--skip-fields=", "--skip-chars=", "--check-chars=")):
+                idx += 1
+                continue
+            if tok.startswith("--"):
+                idx += 1
+                continue
+            if tok.startswith("-") and len(tok) > 1:
+                cluster = tok[1:]
+                consumed_next = False
+                for ci, ch in enumerate(cluster):
+                    if ch in ("f", "s", "w"):
+                        if ci == len(cluster) - 1:
+                            consumed_next = True
+                        break
+                if consumed_next and idx + 1 >= len(args):
+                    return False, f"uniq option {tok} is missing its argument"
+                idx += 2 if consumed_next else 1
+                continue
+            positional += 1
+            idx += 1
+        if positional >= 2:
+            return False, "uniq with output file argument can write files"
+        return True, None
     if cmd == "sort":
         for tok in args:
             if tok == "--":
@@ -652,6 +694,7 @@ def _migrate_schema(conn: sqlite3.Connection) -> None:
         ("kind", "TEXT NOT NULL DEFAULT 'agy'"),
         ("extra_args", "TEXT"),
         ("write_policy", "TEXT"),
+        ("effective_write_policy", "TEXT"),
     )
     for col, col_type in migrations:
         if col not in existing:
@@ -700,6 +743,7 @@ def init_db(bus_dir: str | Path | None = None) -> Path:
                     skip_permissions INTEGER NOT NULL DEFAULT 0,
                     extra_args TEXT,
                     write_policy TEXT,
+                    effective_write_policy TEXT,
                     status TEXT NOT NULL DEFAULT 'pending',
                     exit_code INTEGER,
                     summary TEXT,
@@ -1065,6 +1109,30 @@ def set_task_pid(
             raise
 
 
+def set_task_effective_write_policy(
+    task_id: str,
+    effective_write_policy: str | None,
+    bus_dir: str | Path | None = None,
+) -> None:
+    """Record the resolved effective write policy enforced by the Worker."""
+    now = utc_now_iso()
+    with _db_conn(bus_dir) as conn:
+        try:
+            conn.execute("BEGIN IMMEDIATE;")
+            conn.execute(
+                """
+                UPDATE tasks
+                SET effective_write_policy = ?, updated_at = ?
+                WHERE id = ?;
+                """,
+                (effective_write_policy, now, task_id),
+            )
+            conn.execute("COMMIT;")
+        except Exception:
+            conn.execute("ROLLBACK;")
+            raise
+
+
 def is_cancel_requested(
     task_id: str,
     bus_dir: str | Path | None = None,
@@ -1087,6 +1155,7 @@ def complete_task(
     git_diff_stat: str | None = None,
     token_usage: dict[str, Any] | None = None,
     denied_actions: list[str] | None = None,
+    effective_write_policy: str | None = None,
     bus_dir: str | Path | None = None,
 ) -> bool:
     """Mark an active (running/pending) task as done, failed, or cancelled.
@@ -1114,11 +1183,23 @@ def complete_task(
                     git_diff_stat = COALESCE(?, git_diff_stat),
                     token_usage = COALESCE(?, token_usage),
                     denied_actions = COALESCE(?, denied_actions),
+                    effective_write_policy = COALESCE(?, effective_write_policy),
                     pid = NULL,
                     updated_at = ?
                 WHERE id = ? AND status IN ('running', 'pending');
                 """,
-                (status, exit_code, summary, conversation_id, git_diff_stat, usage_json, denied_json, now, task_id),
+                (
+                    status,
+                    exit_code,
+                    summary,
+                    conversation_id,
+                    git_diff_stat,
+                    usage_json,
+                    denied_json,
+                    effective_write_policy,
+                    now,
+                    task_id,
+                ),
             )
             updated = cur.rowcount == 1
             conn.execute("COMMIT;")

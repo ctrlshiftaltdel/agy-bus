@@ -1,11 +1,11 @@
-"""Phase 2 unit & integration tests for macOS project write isolation (B2)."""
+"""Phase 2 unit & integration tests for macOS project write isolation (B2 + PR #1 review fixes)."""
 
 from __future__ import annotations
 
+import asyncio
 import json
 import os
 from pathlib import Path
-import stat
 import subprocess
 import sys
 
@@ -31,6 +31,7 @@ def test_b2_policy_resolution_and_root_authorization(tmp_path: Path) -> None:
 
     cfg = isolation.IsolationConfig(
         default_policy="workspace",
+        max_policy="host",
         allow_host_policy=True,
         allowed_project_roots=(str(allowed_root),),
         host_allowed_roots=(str(allowed_root),),
@@ -61,18 +62,241 @@ def test_b2_host_policy_authorization_and_fail_closed(tmp_path: Path) -> None:
     cfg_no_host = isolation.IsolationConfig(
         default_policy="workspace",
         allow_host_policy=False,
+        allowed_project_roots=(str(repo_a),),
     )
-    with pytest.raises(isolation.IsolationError, match="Host write policy is disabled"):
+    with pytest.raises(isolation.IsolationError, match="Host write policy is disabled|exceeds Worker max_policy"):
         isolation.resolve_effective_policy("host", repo_a, cfg_no_host)
 
     cfg_scoped_host = isolation.IsolationConfig(
         default_policy="workspace",
+        max_policy="host",
         allow_host_policy=True,
+        allowed_project_roots=(str(repo_a), str(repo_b)),
         host_allowed_roots=(str(repo_a),),
     )
     assert isolation.resolve_effective_policy("host", repo_a, cfg_scoped_host) == "host"
     with pytest.raises(isolation.IsolationError, match="not authorized for host write policy"):
         isolation.resolve_effective_policy("host", repo_b, cfg_scoped_host)
+
+
+def test_p0_3_restricted_requires_allowed_roots_rejects_broad_roots_and_blocks_escalation(tmp_path: Path) -> None:
+    repo = _make_git_repo(tmp_path / "repo")
+
+    # 1. Empty allowed_project_roots must fail closed for restricted policies
+    cfg_no_roots = isolation.IsolationConfig(
+        default_policy="workspace",
+        allow_host_policy=False,
+        allowed_project_roots=(),
+    )
+    with pytest.raises(isolation.IsolationError, match="AGY_ALLOWED_PROJECT_ROOTS"):
+        isolation.resolve_effective_policy("workspace", repo, cfg_no_roots)
+    with pytest.raises(isolation.IsolationError, match="AGY_ALLOWED_PROJECT_ROOTS"):
+        isolation.resolve_effective_policy("readonly", repo, cfg_no_roots)
+
+    # 2. Overly broad roots (/, HOME, /tmp) must be rejected
+    for broad in ("/", os.path.expanduser("~"), "/tmp"):
+        assert isolation.is_overly_broad_root(broad) is True
+        cfg_broad = isolation.IsolationConfig(
+            default_policy="workspace",
+            allow_host_policy=False,
+            allowed_project_roots=(broad,),
+        )
+        with pytest.raises(isolation.IsolationError, match="overly broad"):
+            isolation.validate_config(cfg_broad)
+        with pytest.raises(isolation.IsolationError, match="overly broad"):
+            isolation.resolve_effective_policy("workspace", repo, cfg_broad)
+
+    # 3. Default readonly (with max_policy unset -> effective max = readonly) blocks escalation to workspace
+    cfg_ro = isolation.IsolationConfig(
+        default_policy="readonly",
+        allow_host_policy=False,
+        allowed_project_roots=(str(repo),),
+    )
+    assert cfg_ro.effective_max_policy() == "readonly"
+    assert isolation.resolve_effective_policy(None, repo, cfg_ro) == "readonly"
+    with pytest.raises(isolation.IsolationError, match="exceeds Worker max_policy"):
+        isolation.resolve_effective_policy("workspace", repo, cfg_ro)
+
+    # 4. cwd outside project_root (even if project_root itself is allowed) is rejected
+    outside_cwd = tmp_path / "outside_cwd"
+    outside_cwd.mkdir()
+    cfg_ws = isolation.IsolationConfig(
+        default_policy="workspace",
+        allow_host_policy=False,
+        allowed_project_roots=(str(repo),),
+    )
+    with pytest.raises(isolation.IsolationError, match="outside"):
+        isolation.resolve_effective_policy("workspace", repo, cfg_ws, cwd=outside_cwd)
+
+
+def test_p0_2_strict_env_config_fail_closed_startup_and_execution(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    bus_dir = tmp_path / "bus_p0_2"
+    repo = _make_git_repo(tmp_path / "repo")
+    marker = repo / "should_not_run.txt"
+
+    # Unset env -> valid default host
+    for k in (
+        "AGY_DEFAULT_WRITE_POLICY",
+        "AGY_MAX_WRITE_POLICY",
+        "AGY_ALLOW_HOST_POLICY",
+        "AGY_ALLOWED_PROJECT_ROOTS",
+        "AGY_HOST_ALLOWED_ROOTS",
+    ):
+        monkeypatch.delenv(k, raising=False)
+    cfg_default = isolation.IsolationConfig.from_env()
+    assert cfg_default.config_error is None
+    assert cfg_default.default_policy == "host"
+    assert cfg_default.allow_host_policy is True
+
+    bad_env_cases = [
+        {"AGY_DEFAULT_WRITE_POLICY": "workspce"},
+        {"AGY_DEFAULT_WRITE_POLICY": "   "},
+        {"AGY_MAX_WRITE_POLICY": "invalid"},
+        {"AGY_ALLOW_HOST_POLICY": "maybe"},
+        {"AGY_ALLOW_HOST_POLICY": "   "},
+        {"AGY_DEFAULT_WRITE_POLICY": "workspace", "AGY_MAX_WRITE_POLICY": "readonly", "AGY_ALLOWED_PROJECT_ROOTS": str(repo)},
+        {"AGY_DEFAULT_WRITE_POLICY": "host", "AGY_ALLOW_HOST_POLICY": "0"},
+    ]
+
+    for env_overrides in bad_env_cases:
+        for k in (
+            "AGY_DEFAULT_WRITE_POLICY",
+            "AGY_MAX_WRITE_POLICY",
+            "AGY_ALLOW_HOST_POLICY",
+            "AGY_ALLOWED_PROJECT_ROOTS",
+            "AGY_HOST_ALLOWED_ROOTS",
+        ):
+            monkeypatch.delenv(k, raising=False)
+        for k, v in env_overrides.items():
+            monkeypatch.setenv(k, v)
+
+        cfg = isolation.IsolationConfig.from_env()
+        assert cfg.config_error, f"Expected config_error for {env_overrides}"
+
+        # Startup validation must fail closed (raise IsolationError)
+        w = worker.AgyBusWorker(worker.WorkerConfig(bus_dir=bus_dir, notify=False, isolation=cfg))
+        with pytest.raises(isolation.IsolationError):
+            w.run_forever()
+
+        # Execution must fail closed without running subprocess
+        db.init_db(bus_dir)
+        t = db.enqueue_task(prompt=f"echo BAD > {marker}", cwd=str(repo), kind="shell", bus_dir=bus_dir)
+        claimed = db.claim_next_task(bus_dir=bus_dir)
+        assert claimed is not None and claimed["id"] == t["task_id"]
+        w.execute_task(claimed)
+        row = db.get_task(t["task_id"], bus_dir=bus_dir)
+        assert row is not None and row["status"] == "failed" and row["exit_code"] == -5
+        assert not marker.exists()
+
+    # Worker CLI entry point must exit with code 2 on invalid isolation config
+    env_cli = os.environ.copy()
+    env_cli["AGY_BUS_DIR"] = str(tmp_path / "bus_cli_bad")
+    env_cli["AGY_DEFAULT_WRITE_POLICY"] = "typo_policy"
+    proc = subprocess.run(
+        [sys.executable, "-m", "agy_bus.worker"],
+        env=env_cli,
+        capture_output=True,
+        text=True,
+        timeout=5,
+    )
+    assert proc.returncode == 2
+    assert "typo_policy" in (proc.stderr + proc.stdout)
+
+
+def test_p0_1_task_tmp_safety_invalid_id_preexisting_dir_and_symlink(tmp_path: Path) -> None:
+    repo = _make_git_repo(tmp_path / "repo")
+    sentinel_outside = tmp_path / "sentinel_outside.txt"
+    sentinel_outside.write_text("KEEP_ME", encoding="utf-8")
+
+    # 1. Invalid task_id in DB -> execute_task refuses before opening log or creating task_tmp
+    bus_bad_id = tmp_path / "bus_bad_id"
+    db.init_db(bus_bad_id)
+    conn = db.connect_db(bus_bad_id)
+    try:
+        conn.execute("BEGIN IMMEDIATE;")
+        conn.execute(
+            """
+            INSERT INTO tasks (id, kind, prompt, cwd, mode, use_sandbox, status, log_path, created_at, updated_at)
+            VALUES ('../sentinel_outside', 'shell', 'echo hi', ?, 'accept-edits', 0, 'running', ?, '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z');
+            """,
+            (str(repo), str(sentinel_outside)),
+        )
+        conn.execute("COMMIT;")
+    finally:
+        conn.close()
+
+    w_bad = worker.AgyBusWorker(worker.WorkerConfig(bus_dir=bus_bad_id, notify=False))
+    bad_row = db.get_task("../sentinel_outside", bus_dir=bus_bad_id)
+    assert bad_row is not None
+    w_bad.execute_task(bad_row)
+    after_bad = db.get_task("../sentinel_outside", bus_dir=bus_bad_id)
+    assert after_bad is not None and after_bad["status"] == "failed" and after_bad["exit_code"] == -5
+    assert sentinel_outside.read_text(encoding="utf-8") == "KEEP_ME"
+    assert not (bus_bad_id / "task_tmp").exists()
+
+    # 2. Pre-existing task_tmp/<task_id> with sentinel file -> fails closed and does NOT delete existing dir
+    bus_pre = tmp_path / "bus_pre"
+    db.init_db(bus_pre)
+    t_pre = db.enqueue_task(prompt="echo hi", cwd=str(repo), kind="shell", bus_dir=bus_pre)
+    claimed_pre = db.claim_next_task(bus_dir=bus_pre)
+    assert claimed_pre is not None
+
+    pre_dir = bus_pre / "task_tmp" / t_pre["task_id"]
+    pre_dir.mkdir(parents=True)
+    pre_sentinel = pre_dir / "keep.txt"
+    pre_sentinel.write_text("DO_NOT_DELETE", encoding="utf-8")
+
+    fake_sb = tmp_path / "fake_sb_ok"
+    fake_sb.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+    fake_sb.chmod(0o755)
+    cfg_pre = worker.WorkerConfig(
+        bus_dir=bus_pre,
+        notify=False,
+        isolation=isolation.IsolationConfig(
+            default_policy="workspace",
+            allow_host_policy=False,
+            allowed_project_roots=(str(repo),),
+            sandbox_exec_bin=str(fake_sb),
+        ),
+    )
+    # On macOS/simulated darwin, backend readiness passes and create_private_task_tmp rejects pre-existing dir
+    w_pre = worker.AgyBusWorker(cfg_pre)
+    w_pre.execute_task(claimed_pre)
+    res_pre = db.get_task(t_pre["task_id"], bus_dir=bus_pre)
+    assert res_pre is not None and res_pre["status"] == "failed" and res_pre["exit_code"] == -5
+    assert pre_sentinel.is_file() and pre_sentinel.read_text(encoding="utf-8") == "DO_NOT_DELETE"
+
+    # 3. Symlinked task_tmp parent -> fails closed and never touches target dir
+    bus_sym = tmp_path / "bus_sym"
+    db.init_db(bus_sym)
+    outside_target = tmp_path / "outside_tmp_target"
+    outside_target.mkdir()
+    outside_keep = outside_target / "important.txt"
+    outside_keep.write_text("SAFE", encoding="utf-8")
+    (bus_sym / "task_tmp").symlink_to(outside_target)
+
+    t_sym = db.enqueue_task(prompt="echo hi", cwd=str(repo), kind="shell", bus_dir=bus_sym)
+    claimed_sym = db.claim_next_task(bus_dir=bus_sym)
+    assert claimed_sym is not None
+    w_sym = worker.AgyBusWorker(
+        worker.WorkerConfig(
+            bus_dir=bus_sym,
+            notify=False,
+            isolation=isolation.IsolationConfig(
+                default_policy="workspace",
+                allow_host_policy=False,
+                allowed_project_roots=(str(repo),),
+                sandbox_exec_bin=str(fake_sb),
+            ),
+        )
+    )
+    w_sym.execute_task(claimed_sym)
+    res_sym = db.get_task(t_sym["task_id"], bus_dir=bus_sym)
+    assert res_sym is not None and res_sym["status"] == "failed" and res_sym["exit_code"] == -5
+    assert outside_keep.is_file() and outside_keep.read_text(encoding="utf-8") == "SAFE"
 
 
 def test_b2_sbpl_profile_control_area_protection_even_when_bus_inside_project(tmp_path: Path) -> None:
@@ -102,8 +326,6 @@ def test_b2_sbpl_profile_control_area_protection_even_when_bus_inside_project(tm
     idx_cache_reallow = max(i for i, l in enumerate(lines) if f'(allow file-write* (subpath "{cache_real}"))' in l)
     idx_tmp_allow = next(i for i, l in enumerate(lines) if f'(allow file-write* (subpath "{tmp_real}"))' in l)
 
-    # Later matching rules win in Apple SBPL: bus_dir deny must come AFTER project_root allow,
-    # and only project cache + private task_tmp may be re-allowed afterwards.
     assert idx_proj_allow < idx_bus_deny < idx_cache_reallow < idx_tmp_allow
 
     ro_profile = isolation.build_sbpl_profile(
@@ -118,6 +340,77 @@ def test_b2_sbpl_profile_control_area_protection_even_when_bus_inside_project(tm
     assert f'(allow file-write* (subpath "{tmp_real}"))' in ro_profile
 
 
+def test_p1_4_git_probe_never_runs_on_rejected_task_and_uses_safe_sandboxed_flags(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    bus_dir = tmp_path / "bus_git"
+    repo = _make_git_repo(tmp_path / "repo")
+    outside = _make_git_repo(tmp_path / "outside")
+
+    git_calls: list[tuple[list[str], dict[str, str]]] = []
+    real_run = subprocess.run
+
+    def _spy_run(cmd, *args, **kwargs):  # type: ignore[no-untyped-def]
+        cmd_list = list(cmd) if isinstance(cmd, (list, tuple)) else [str(cmd)]
+        if any("git" in str(c) for c in cmd_list):
+            git_calls.append((cmd_list, dict(kwargs.get("env") or {})))
+            return subprocess.CompletedProcess(cmd_list, 0, "abc123\n", "")
+        return real_run(cmd, *args, **kwargs)
+
+    monkeypatch.setattr(worker.subprocess, "run", _spy_run)
+
+    # 1. Unauthorized cwd -> rejected BEFORE any git probe is invoked
+    cfg = worker.WorkerConfig(
+        bus_dir=bus_dir,
+        notify=False,
+        isolation=isolation.IsolationConfig(
+            default_policy="workspace",
+            allow_host_policy=False,
+            allowed_project_roots=(str(repo),),
+        ),
+    )
+    w = worker.AgyBusWorker(cfg)
+    t_rej = db.enqueue_task(prompt="echo hi", cwd=str(outside), kind="shell", bus_dir=bus_dir)
+    claimed_rej = db.claim_next_task(bus_dir=bus_dir)
+    assert claimed_rej is not None and claimed_rej["id"] == t_rej["task_id"]
+    w.execute_task(claimed_rej)
+    assert git_calls == [], f"Rejected task must not spawn git, got: {git_calls}"
+
+    # 2. Restricted git probe must include safe -c flags, GIT_OPTIONAL_LOCKS=0, and readonly sandbox-exec wrapper
+    monkeypatch.setattr(isolation.sys, "platform", "darwin")
+    fake_sb = tmp_path / "fake_sb"
+    fake_sb.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+    fake_sb.chmod(0o755)
+    task_tmp = tmp_path / "tmp_probe"
+    task_tmp.mkdir()
+    iso_cfg = isolation.IsolationConfig(
+        default_policy="workspace",
+        allow_host_policy=False,
+        allowed_project_roots=(str(repo),),
+        sandbox_exec_bin=str(fake_sb),
+    )
+    proc = worker._run_git_probe(
+        ["rev-parse", "HEAD"],
+        cwd=str(repo),
+        effective_policy="workspace",
+        project_root=str(repo),
+        task_tmp_dir=task_tmp,
+        bus_dir=bus_dir,
+        isolation_config=iso_cfg,
+    )
+    assert proc is not None and (proc.stdout or "").strip() == "abc123"
+    assert len(git_calls) == 1
+    cmd_used, env_used = git_calls[0]
+    assert cmd_used[0] == str(fake_sb)
+    assert "-p" in cmd_used
+    profile_arg = cmd_used[cmd_used.index("-p") + 1]
+    assert f'(allow file-write* (subpath "{os.path.realpath(str(repo))}"))' not in profile_arg
+    assert "core.fsmonitor=false" in cmd_used
+    assert "core.hooksPath=/dev/null" in cmd_used
+    assert env_used.get("GIT_OPTIONAL_LOCKS") == "0"
+
+
 def test_b2_worker_prelaunch_fail_closed_never_runs_subprocess(tmp_path: Path) -> None:
     bus_dir = tmp_path / "bus"
     repo = _make_git_repo(tmp_path / "repo")
@@ -129,6 +422,7 @@ def test_b2_worker_prelaunch_fail_closed_never_runs_subprocess(tmp_path: Path) -
         isolation=isolation.IsolationConfig(
             default_policy="workspace",
             allow_host_policy=False,
+            allowed_project_roots=(str(repo),),
             sandbox_exec_bin=str(tmp_path / "nonexistent-sandbox-exec"),
         ),
     )
@@ -150,11 +444,46 @@ def test_b2_worker_prelaunch_fail_closed_never_runs_subprocess(tmp_path: Path) -
     assert done["exit_code"] == -5
     assert "fail-closed" in (done["summary"] or "").lower()
     assert not marker.exists()
-    # Per-task temp directory must be cleaned up even after fail-closed error.
     assert not (bus_dir / "task_tmp" / task["task_id"]).exists()
 
 
-def test_b2_worker_crashing_backend_never_falls_back_to_host(tmp_path: Path) -> None:
+def test_p1_5_unsupported_linux_platform_fails_closed(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(isolation.sys, "platform", "linux")
+    bus_dir = tmp_path / "bus_linux"
+    repo = _make_git_repo(tmp_path / "repo")
+    marker = repo / "linux_should_not_run.txt"
+
+    cfg = worker.WorkerConfig(
+        bus_dir=bus_dir,
+        notify=False,
+        isolation=isolation.IsolationConfig(
+            default_policy="workspace",
+            allow_host_policy=False,
+            allowed_project_roots=(str(repo),),
+        ),
+    )
+    w = worker.AgyBusWorker(cfg)
+    task = db.enqueue_task(prompt=f"echo LINUX > {marker}", cwd=str(repo), kind="shell", bus_dir=bus_dir)
+    claimed = db.claim_next_task(bus_dir=bus_dir)
+    assert claimed is not None
+    w.execute_task(claimed)
+
+    done = db.get_task(task["task_id"], bus_dir=bus_dir)
+    assert done is not None
+    assert done["status"] == "failed"
+    assert done["exit_code"] == -5
+    assert "current platform: linux" in (done["summary"] or "").lower()
+    assert not marker.exists()
+
+
+def test_b2_worker_crashing_backend_never_falls_back_to_host(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(isolation.sys, "platform", "darwin")
     bus_dir = tmp_path / "bus"
     repo = _make_git_repo(tmp_path / "repo")
     marker = repo / "fallback_marker.txt"
@@ -168,13 +497,12 @@ def test_b2_worker_crashing_backend_never_falls_back_to_host(tmp_path: Path) -> 
         isolation=isolation.IsolationConfig(
             default_policy="workspace",
             allow_host_policy=False,
+            allowed_project_roots=(str(repo),),
             sandbox_exec_bin=str(fake_sb),
         ),
     )
     w = worker.AgyBusWorker(cfg)
 
-    # Also verify conflicting agy flags (skip_permissions=True, use_sandbox=False, extra_args)
-    # cannot escalate out of workspace policy.
     task = db.enqueue_task(
         prompt=f"echo ESCAPED > {marker}",
         cwd=str(repo),
@@ -207,12 +535,12 @@ def test_b2_legacy_db_row_and_unauthorized_host_cannot_escalate(tmp_path: Path) 
         isolation=isolation.IsolationConfig(
             default_policy="workspace",
             allow_host_policy=False,
+            allowed_project_roots=(str(repo),),
             sandbox_exec_bin=str(tmp_path / "missing-sb"),
         ),
     )
     w = worker.AgyBusWorker(cfg)
 
-    # Legacy task with write_policy=NULL inherits Worker default_policy ('workspace'), not 'host'.
     legacy_task = db.enqueue_task(
         prompt=f"echo LEGACY > {marker}",
         cwd=str(repo),
@@ -229,7 +557,6 @@ def test_b2_legacy_db_row_and_unauthorized_host_cannot_escalate(tmp_path: Path) 
     assert res_legacy["exit_code"] == -5
     assert not marker.exists()
 
-    # Explicitly requesting write_policy='host' is rejected fail-closed when allow_host_policy=False.
     host_task = db.enqueue_task(
         prompt=f"echo HOST > {marker}",
         cwd=str(repo),
@@ -244,32 +571,75 @@ def test_b2_legacy_db_row_and_unauthorized_host_cannot_escalate(tmp_path: Path) 
     assert res_host is not None
     assert res_host["status"] == "failed"
     assert res_host["exit_code"] == -5
-    assert "Host write policy is disabled" in (res_host["summary"] or "")
+    assert ("host write policy is disabled" in (res_host["summary"] or "").lower()) or (
+        "exceeds worker max_policy" in (res_host["summary"] or "").lower()
+    )
     assert not marker.exists()
 
 
-def test_b2_capabilities_and_doctor_report_isolation_status(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]) -> None:
-    bus_dir = tmp_path / "bus"
+def test_p2_4_effective_write_policy_persisted_and_exposed_via_mcp(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    bus_dir = tmp_path / "bus_eff"
+    repo = _make_git_repo(tmp_path / "repo")
+    monkeypatch.setenv("AGY_BUS_DIR", str(bus_dir))
+    db.init_db(bus_dir)
+
+    t = db.enqueue_task(prompt="echo ok", cwd=str(repo), kind="shell", bus_dir=bus_dir)
+    claimed = db.claim_next_task(bus_dir=bus_dir)
+    assert claimed is not None and claimed["write_policy"] is None
+
+    w = worker.AgyBusWorker(worker.WorkerConfig(bus_dir=bus_dir, notify=False))
+    w.execute_task(claimed)
+
+    row = db.get_task(t["task_id"], bus_dir=bus_dir)
+    assert row is not None and row["status"] == "done"
+    assert row["write_policy"] is None
+    assert row["effective_write_policy"] == "host"
+
+    st = asyncio.run(mcp_server.get_task_status(t["task_id"]))
+    assert st.get("write_policy") is None
+    assert st["effective_write_policy"] == "host"
+
+
+def test_p1_6_doctor_prefers_online_worker_isolation_and_marks_offline(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    bus_dir = tmp_path / "bus_doc"
+    repo = _make_git_repo(tmp_path / "repo")
     monkeypatch.setenv("AGY_BUS_DIR", str(bus_dir))
     monkeypatch.delenv("AGY_DEFAULT_WRITE_POLICY", raising=False)
+    monkeypatch.delenv("AGY_MAX_WRITE_POLICY", raising=False)
     monkeypatch.delenv("AGY_ALLOW_HOST_POLICY", raising=False)
+    monkeypatch.delenv("AGY_ALLOWED_PROJECT_ROOTS", raising=False)
 
-    cfg = worker.WorkerConfig.from_env()
-    assert cfg.isolation.default_policy == "host"
-    assert cfg.isolation.allow_host_policy is True
+    # 1. Worker offline -> doctor must report isolation=None & isolation_source=worker_offline_or_stale
+    cli._cmd_doctor(as_json=True)
+    doc_offline = json.loads(capsys.readouterr().out)
+    assert doc_offline["isolation"] is None
+    assert doc_offline["isolation_source"] == "worker_offline_or_stale"
+    assert doc_offline["local_isolation_probe"]["default_policy"] == "host"
 
-    caps = worker.collect_agy_capabilities(cfg, db.utc_now_iso())
-    iso = caps["isolation"]
-    assert iso["default_policy"] == "host"
-    assert iso["enforced_by_default"] is False
-    if sys.platform == "darwin":
-        assert iso["backend"] == "macos-sandbox-exec"
-        assert iso["deprecated_api"] is True
+    # 2. Worker online with DIFFERENT isolation config (workspace) than CLI env (host)
+    worker_cfg = worker.WorkerConfig(
+        bus_dir=bus_dir,
+        notify=False,
+        isolation=isolation.IsolationConfig(
+            default_policy="workspace",
+            max_policy="workspace",
+            allow_host_policy=False,
+            allowed_project_roots=(str(repo),),
+        ),
+    )
+    caps = worker.collect_agy_capabilities(worker_cfg, db.utc_now_iso())
+    db.write_capabilities(caps, bus_dir)
 
-    rc = cli._cmd_doctor(as_json=True)
-    captured = capsys.readouterr()
-    doc = json.loads(captured.out)
-    assert "isolation" in doc
-    assert doc["isolation"]["default_policy"] == "host"
-    assert doc["isolation"]["enforced_by_default"] is False
-    assert rc in (0, 1)
+    cli._cmd_doctor(as_json=True)
+    doc_online = json.loads(capsys.readouterr().out)
+    assert doc_online["isolation_source"] == "worker"
+    assert doc_online["isolation"]["default_policy"] == "workspace"
+    assert doc_online["isolation"]["enforced_by_default"] is True
+    assert doc_online["local_isolation_probe"]["default_policy"] == "host"

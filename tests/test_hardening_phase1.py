@@ -839,3 +839,111 @@ def test_a4_bounded_shell_memory_streaming_and_truncation_wording(tmp_path: Path
     assert "see log_path for full output" not in d64["summary"]
     assert d64["peak"] < 8 * 1024 * 1024, f"64 MiB peak={d64['peak']} (1 MiB peak={d1['peak']})"
 
+
+def test_p2_uniq_readonly_classification() -> None:
+    # Safe read-only forms (stdin or single input file)
+    for cmd in (
+        "cat file.txt | uniq",
+        "uniq -c file.txt",
+        "uniq -f 1 file.txt",
+        "uniq -s 2 -w 4 file.txt",
+        "uniq --skip-fields=1 file.txt",
+        "uniq -- file.txt",
+    ):
+        ok, reason = db.classify_readonly_shell_command(cmd)
+        assert ok is True, f"Expected readonly for {cmd!r}, got reason={reason!r}"
+
+    # Mutating forms (output file operand present) must NOT be treated as read-only
+    for cmd in (
+        "uniq in.txt out.txt",
+        "uniq -c in.txt out.txt",
+        "uniq -f 1 in.txt out.txt",
+        "uniq -s 2 -w 4 in.txt out.txt",
+        "uniq --skip-fields=1 in.txt out.txt",
+        "uniq -- in.txt out.txt",
+        "uniq -f",
+    ):
+        ok, reason = db.classify_readonly_shell_command(cmd)
+        assert ok is False, f"Expected non-readonly for {cmd!r}"
+        assert reason
+
+
+def test_p2_bounded_buffer_utf8_exact_and_split_head_boundary() -> None:
+    from agy_bus.worker import BoundedStreamBuffer
+
+    # "中"=3 bytes, "文"=3 bytes, "字"=3 bytes
+    payload = "中文字".encode("utf-8") + b"X" * 100 + "结尾".encode("utf-8")
+
+    # Exact boundary right after "中文" (6 bytes) must preserve both characters
+    buf_exact = BoundedStreamBuffer(head_bytes=6, tail_bytes=32)
+    buf_exact.append(payload)
+    rendered_exact = buf_exact.render_text()
+    assert rendered_exact.startswith("中文\n")
+    assert "结尾" in rendered_exact
+    assert "\ufffd" not in rendered_exact
+
+    # Split 1 byte into "文" (4 bytes) or 2 bytes into "文" (5 bytes) must trim cleanly to "中"
+    for head_len in (4, 5):
+        buf_split = BoundedStreamBuffer(head_bytes=head_len, tail_bytes=32)
+        buf_split.append(payload)
+        rendered_split = buf_split.render_text()
+        assert rendered_split.startswith("中\n")
+        assert "结尾" in rendered_split
+        assert "\ufffd" not in rendered_split
+
+    # Split 1 byte into "字" (7 bytes) must preserve "中文"
+    buf_split7 = BoundedStreamBuffer(head_bytes=7, tail_bytes=32)
+    buf_split7.append(payload)
+    rendered_split7 = buf_split7.render_text()
+    assert rendered_split7.startswith("中文\n")
+    assert "结尾" in rendered_split7
+    assert "\ufffd" not in rendered_split7
+
+
+def test_p2_cli_restart_reads_launchagent_plist_bus_dir(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import plistlib
+
+    cli_bus = tmp_path / "cli_idle_bus"
+    plist_bus = tmp_path / "plist_busy_bus"
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    db.init_db(cli_bus)
+    db.init_db(plist_bus)
+
+    # Put a running task ONLY in the LaunchAgent's configured bus_dir
+    t = db.enqueue_task(prompt="echo busy", cwd=str(repo), kind="shell", bus_dir=plist_bus)
+    claimed = db.claim_next_task(bus_dir=plist_bus)
+    assert claimed is not None and claimed["id"] == t["task_id"]
+
+    fake_home = tmp_path / "home_plist"
+    plist_path = fake_home / "Library" / "LaunchAgents" / "com.local.agy-bus.worker.plist"
+    plist_path.parent.mkdir(parents=True, exist_ok=True)
+    plist_data = {
+        "Label": "com.local.agy-bus.worker",
+        "EnvironmentVariables": {"AGY_BUS_DIR": str(plist_bus)},
+    }
+    plist_path.write_bytes(plistlib.dumps(plist_data))
+
+    monkeypatch.setenv("HOME", str(fake_home))
+    monkeypatch.setenv("AGY_BUS_DIR", str(cli_bus))
+    monkeypatch.setattr(cli.sys, "platform", "darwin")
+
+    calls: list[list[str]] = []
+
+    def _mock_run(cmd, **kwargs):  # type: ignore[no-untyped-def]
+        calls.append(list(cmd))
+        return subprocess.CompletedProcess(cmd, 0, "", "")
+
+    monkeypatch.setattr(cli.subprocess, "run", _mock_run)
+
+    # Even though CLI's AGY_BUS_DIR is idle, restart must inspect plist_bus and refuse
+    assert cli._cmd_restart() == 1
+    assert calls == []
+
+    # Once plist_bus task finishes, restart succeeds
+    db.complete_task(t["task_id"], "done", 0, "ok", bus_dir=plist_bus)
+    assert cli._cmd_restart() == 0
+    assert any("unload" in c for c in calls) and any("load" in c for c in calls)

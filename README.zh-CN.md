@@ -102,10 +102,10 @@ curl -fsSL https://raw.githubusercontent.com/ctrlshiftaltdel/agy-bus/main/instal
 | **Name** | `agy-bus` |
 | **Description** | `Local async task bus for agy CLI` |
 | **Command** | `~/.agy-bus/.venv/bin/agy-bus-mcp` *（安装后已自动复制到剪贴板）* |
-| **Allow full file access** | **勾选** *（若不想开启全盘权限，也可将 `~/.agy-bus` 添加至 Connected Folders）* |
+| **文件权限（推荐）** | 将 `~/.agy-bus` 添加至 **Connected Folders** *（无需开启“Allow full file access”；注意 Connected Folders 仅限制 `agy-bus-mcp`，后台 Worker 仍在宿主机当前用户权限下独立运行）* |
 
 > **为什么直接指向 `.venv/bin/agy-bus-mcp` 而不是用 `uv run`？**
-> 跳过 `uv` 启动与缓存目录读取可实现**毫秒级 MCP 握手**，无论是否勾选全盘文件访问都可稳定运行。
+> 跳过 `uv` 启动与缓存目录读取可实现**毫秒级 MCP 握手**，仅配置 Connected Folders 即可稳定运行。
 >
 > **无需单独安装 Skill：** `agy-bus-mcp` 已将核心“Gemini 优先”与会话续用规则直接内置于 MCP 工具描述中（并保留 `SERVER_INSTRUCTIONS` 兼容其他客户端），配完 Local MCP 即可开箱即用。如需进阶模板，仓库仍提供可选的 [`skills/agy-bus-orchestrator/SKILL.md`](./skills/agy-bus-orchestrator/SKILL.md)。
 
@@ -115,9 +115,9 @@ curl -fsSL https://raw.githubusercontent.com/ctrlshiftaltdel/agy-bus/main/instal
 
 | 类型 | 名称 | 说明 |
 | :--- | :--- | :--- |
-| Tool | `run_host_command(command, cwd, timeout_seconds=120, wait_seconds=12, read_only=False)` | 直接在宿主机 Worker 运行确定性 shell 命令（**0 `agy` token**、1–5 秒返回；仅当命令通过保守只读白名单校验时才绕过项目级串行锁，未通过校验的 `read_only=True` 会自动降级为串行执行并返回 `read_only_downgraded=True`） |
+| Tool | `run_host_command(command, cwd, timeout_seconds=120, wait_seconds=12, read_only=False, write_policy="")` | 直接在宿主机 Worker 运行确定性 shell 命令（**0 `agy` token**、1–5 秒返回；仅当命令通过保守只读白名单校验时才绕过项目级串行锁，未通过校验的 `read_only=True` 自动降级为串行执行并返回 `read_only_downgraded=True`）。可选 `write_policy`（`readonly` / `workspace` / `host` / `""` 沿用 Worker 默认）由 Worker 侧鉴权并 fail-closed 执行 |
 | Tool | `enqueue_task(...)` | 精简 8+1 参数接口（`prompt`、`cwd`、`mode`、`model`、`conversation_id`、`timeout_seconds`、`skip_permissions`、`use_sandbox`，外加 `extra_args` 透传逃生口），将 AI 编码/重构任务入队交给后台 `agy` Worker |
-| Tool | `get_task_status(task_id, include_log_tail=False, tail_lines=40, wait_seconds=0)` | 异步非阻塞等待（`0..30s`），返回 `status`、`elapsed_seconds`、`exit_code`、`summary`、`git_diff_stat`、`token_usage`、`denied_actions`、`conversation_id` 与实时流式 `log_tail` |
+| Tool | `get_task_status(task_id, include_log_tail=False, tail_lines=40, wait_seconds=0)` | 异步非阻塞等待（`0..30s`），返回 `status`、`elapsed_seconds`、`exit_code`、`summary`、`write_policy`、`effective_write_policy`、`git_diff_stat`、`token_usage`、`denied_actions`、`conversation_id` 与实时流式 `log_tail` |
 | Tool | `list_tasks(limit=10, status="")` | 列出最近任务（`1..200`）、耗时与 prompt 预览；支持按状态过滤 |
 | Tool | `cancel_task(task_id)` | 取消 `pending` 任务，或优雅终止正在 `running` 的任务进程树（并保留 `git_diff_stat`） |
 | Tool | `get_agy_capabilities()` | 返回 Worker 心跳存活状态、结构化 `models` / `agents` / `usage` 配额缓存、`root_idle_timeout`，以及额度偏低时的 `quota_low` / `quota_warnings` |
@@ -173,9 +173,10 @@ agy-bus mcp                 # 直接运行 stdio MCP Server
 | `AGY_ALLOW_HOST_COMMANDS` | `1` | 允许通过 `run_host_command` 在宿主机直跑 shell 命令（默认开启，设为 `0` 可禁用） |
 | `AGY_CAPABILITIES_INTERVAL` | `600` | 刷新 `agy --version`、`models`、`agents` 与 `usage` 缓存的周期（秒） |
 | `AGY_GOPATH` / `AGY_GOMODCACHE` / `AGY_GOCACHE` / `AGY_TMPDIR` | 项目 `.temp/` 或 `<bus_dir>/cache/<project_id>/` | 为每个任务自动注入受管 Go 缓存与 `TMPDIR`/`GOTMPDIR`，避免污染 `~/go` |
-| `AGY_DEFAULT_WRITE_POLICY` | `host` | 可选 OS 级写入隔离默认策略（`readonly` / `workspace` / `host`）；因 macOS `/usr/bin/sandbox-exec` 属 Apple 已弃用接口，默认保持 `host`，按需显式启用 `workspace` 或 `readonly` |
-| `AGY_ALLOW_HOST_POLICY` | 默认随 `AGY_DEFAULT_WRITE_POLICY=host` 为 `1`，否则为 `0` | 是否允许任务使用非隔离 `host` 策略（设为 `0` 时 fail-closed 拒绝） |
-| `AGY_ALLOWED_PROJECT_ROOTS` / `AGY_HOST_ALLOWED_ROOTS` | 空（不限） | Worker 侧授权的冒号分隔项目根目录白名单 / 允许 `host` 策略的目录白名单 |
+| `AGY_DEFAULT_WRITE_POLICY` | `host` | 可选 OS 级写入隔离默认策略（`readonly` / `workspace` / `host`；非法或空白配置在启动与执行阶段均 fail-closed 拒绝）；因 macOS `/usr/bin/sandbox-exec` 属 Apple 已弃用接口，默认保持 `host` |
+| `AGY_MAX_WRITE_POLICY` | 随 `AGY_ALLOW_HOST_POLICY` / `AGY_DEFAULT_WRITE_POLICY` 推导 | 策略上限（`readonly` < `workspace` < `host`），禁止调用方通过请求参数提权超过 Worker 授权上限 |
+| `AGY_ALLOW_HOST_POLICY` | 默认随 default/max=`host` 为 `1`，否则为 `0` | 是否允许任务使用非隔离 `host` 策略（严格布尔解析，设为 `0` 时 fail-closed 拒绝） |
+| `AGY_ALLOWED_PROJECT_ROOTS` / `AGY_HOST_ALLOWED_ROOTS` | 空（受限模式必填非空） | Worker 侧授权的冒号分隔项目根目录白名单（拒绝 `/`、`$HOME`、`/tmp` 等过宽目录） |
 | `AGY_SANDBOX_EXEC_BIN` | `/usr/bin/sandbox-exec` | macOS Seatbelt 隔离后端路径（受限策略下不可用则 fail-closed 返回 `exit_code=-5`） |
 
 > **安全与权限边界说明：** Gemini Desktop 的 Connected Folders 仅约束 `agy-bus-mcp` 进程（仅读写 `.agy_bus/`），后台 Worker 运行在宿主机当前用户权限下（`enqueue_task` 与 `run_host_command` 均声明 `destructiveHint=True, openWorldHint=True`）。第一阶段加固已落地项目级互斥锁、单 Worker 排他锁（`worker.lock`）、shell 有界流式内存缓冲、受管 Go/临时目录及 `<bus_dir>/logs/<task_id>.log` 路径收口；第二阶段新增基于 macOS `sandbox-exec` 的可选项目级写入隔离（`readonly` / `workspace` / `host`，fail-closed，控制区始终受保护），因依赖已弃用接口故默认保持 `host` 不强制开启。

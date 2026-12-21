@@ -474,6 +474,7 @@ async def get_task_status(
             "remote_agent": task.get("remote_agent", False),
             "extra_args": task.get("extra_args"),
             "write_policy": task.get("write_policy"),
+            "effective_write_policy": task.get("effective_write_policy"),
             "started_at": task.get("started_at"),
         }
     )

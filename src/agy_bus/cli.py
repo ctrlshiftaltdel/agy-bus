@@ -4,7 +4,9 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import platform
+import plistlib
 import shutil
 import subprocess
 import sys
@@ -64,7 +66,13 @@ def _cmd_doctor(as_json: bool = False) -> int:
     except Exception:
         pass
 
-    iso_status = isolation.probe_isolation_backend(isolation.IsolationConfig.from_env())
+    local_iso_probe = isolation.probe_isolation_backend(isolation.IsolationConfig.from_env())
+    worker_iso = (
+        caps.get("isolation")
+        if (worker_alive and isinstance(caps, dict) and isinstance(caps.get("isolation"), dict))
+        else None
+    )
+    iso_source = "worker" if worker_iso is not None else "worker_offline_or_stale"
 
     if as_json:
         payload = {
@@ -83,7 +91,9 @@ def _cmd_doctor(as_json: bool = False) -> int:
             "worker_alive": worker_alive,
             "worker_pid": caps.get("worker_pid") if caps else None,
             "heartbeat_age_seconds": hb_age,
-            "isolation": iso_status,
+            "isolation": worker_iso,
+            "isolation_source": iso_source,
+            "local_isolation_probe": local_iso_probe,
         }
         print(json.dumps(payload, ensure_ascii=False, indent=2))
         return 0 if agy_ok else 1
@@ -95,11 +105,25 @@ def _cmd_doctor(as_json: bool = False) -> int:
     print(f"SQLite DB      : {db_path} ({'OK' if db_path.is_file() else 'MISSING'})")
     print(f"agy CLI        : {agy_bin} ({agy_version if agy_ok else 'NOT FOUND / ERROR'})")
     print(f"agy-bus in PATH: {cli_in_path or 'NOT IN PATH (symlink ~/.local/bin/agy-bus)'}")
-    iso_avail = "available" if iso_status["available"] else "unavailable"
-    iso_dep = ", deprecated API" if iso_status["deprecated_api"] else ""
+    if worker_iso is not None:
+        iso_avail = "available" if worker_iso.get("available") else "unavailable"
+        iso_dep = ", deprecated API" if worker_iso.get("deprecated_api") else ""
+        print(
+            f"Write isolation: {worker_iso.get('backend')} ({iso_avail}{iso_dep}; "
+            f"default_policy={worker_iso.get('default_policy')}, "
+            f"max_policy={worker_iso.get('max_policy', 'unknown')}, "
+            f"allow_host={worker_iso.get('allow_host_policy')}) [source: live Worker]"
+        )
+    else:
+        print("Write isolation: unknown (worker offline or stale)")
+    local_avail = "available" if local_iso_probe["available"] else "unavailable"
+    local_dep = ", deprecated API" if local_iso_probe["deprecated_api"] else ""
+    local_err = f", config_error={local_iso_probe['config_error']}" if local_iso_probe.get("config_error") else ""
     print(
-        f"Write isolation: {iso_status['backend']} ({iso_avail}{iso_dep}; "
-        f"default_policy={iso_status['default_policy']}, allow_host={iso_status['allow_host_policy']})"
+        f"Local env probe: {local_iso_probe['backend']} ({local_avail}{local_dep}; "
+        f"default_policy={local_iso_probe['default_policy']}, "
+        f"max_policy={local_iso_probe['max_policy']}, "
+        f"allow_host={local_iso_probe['allow_host_policy']}{local_err})"
     )
     if worker_alive:
         print(f"Worker status  : RUNNING (pid={caps.get('worker_pid')}, heartbeat {hb_age}s ago)")
@@ -232,6 +256,25 @@ def _cmd_clean(days: int, keep_min: int, dry_run: bool) -> int:
     return 0
 
 
+def _resolve_launchagent_bus_dir(plist_path: Path) -> Path | None:
+    """Extract AGY_BUS_DIR from a LaunchAgent plist if explicitly configured."""
+    if not plist_path.is_file():
+        return None
+    try:
+        with plist_path.open("rb") as fh:
+            data = plistlib.load(fh)
+    except Exception:
+        return None
+    if not isinstance(data, dict):
+        return None
+    env_vars = data.get("EnvironmentVariables")
+    if isinstance(env_vars, dict):
+        raw_bus = env_vars.get("AGY_BUS_DIR")
+        if isinstance(raw_bus, str) and raw_bus.strip():
+            return Path(os.path.expanduser(raw_bus.strip())).resolve()
+    return None
+
+
 def _check_running_tasks_before_restart(bus_dir: Path | None = None) -> tuple[bool, str | None]:
     """Verify target bus has no active running tasks before stopping/restarting Worker."""
     resolved_bus = db.get_bus_dir(bus_dir)
@@ -256,7 +299,8 @@ def _cmd_restart() -> int:
         print("Run install.sh first, or start foreground worker with `agy-bus worker`.", file=sys.stderr)
         return 1
 
-    ok, err_msg = _check_running_tasks_before_restart()
+    target_bus_dir = _resolve_launchagent_bus_dir(plist)
+    ok, err_msg = _check_running_tasks_before_restart(bus_dir=target_bus_dir)
     if not ok:
         print(err_msg, file=sys.stderr)
         return 1
@@ -282,7 +326,9 @@ def _cmd_update(no_restart: bool) -> int:
     uv_bin = shutil.which("uv")
 
     if not no_restart:
-        ok, err_msg = _check_running_tasks_before_restart()
+        plist = Path.home() / "Library" / "LaunchAgents" / f"{PLIST_LABEL}.plist"
+        target_bus_dir = _resolve_launchagent_bus_dir(plist)
+        ok, err_msg = _check_running_tasks_before_restart(bus_dir=target_bus_dir)
         if not ok:
             print(err_msg, file=sys.stderr)
             return 1
