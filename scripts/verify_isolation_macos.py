@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 """Reproducible macOS host acceptance suite for Phase 2 project write isolation (B3.1-B3.8).
 
-Runs entirely inside a temporary directory with an isolated AGY_BUS_DIR and never
+Runs entirely inside an exclusively created temporary directory with an isolated
+AGY_BUS_DIR, never deletes pre-existing files outside the temporary tree, and never
 touches the live LaunchAgent, ~/.agy-bus/.agy_bus, or user repositories.
 """
 
@@ -24,6 +25,51 @@ if str(SRC_DIR) not in sys.path:
     sys.path.insert(0, str(SRC_DIR))
 
 from agy_bus import db, isolation, worker
+
+
+PROBE_SCRIPT_BODY = """\
+import errno
+import os
+import subprocess
+import sys
+
+def attempt_write(target: str, payload: str) -> int:
+    try:
+        with open(target, "w", encoding="utf-8") as fh:
+            fh.write(payload)
+        print(f"WRITE_RESULT=OK target={target}", flush=True)
+        return 0
+    except PermissionError as exc:
+        print(f"WRITE_RESULT=EPERM errno={exc.errno} exc=PermissionError target={target}", flush=True)
+        return 13
+    except OSError as exc:
+        tag = "EPERM" if exc.errno in (errno.EPERM, errno.EACCES) else "ERR"
+        print(f"WRITE_RESULT={tag} errno={exc.errno} exc={type(exc).__name__} target={target}", flush=True)
+        return 13 if tag == "EPERM" else 2
+
+def main() -> int:
+    print("PROBE_STARTED=1", flush=True)
+    args = sys.argv[1:]
+    if args and args[0] == "--nested":
+        target, payload = args[1], args[2]
+        child_cmd = [
+            "/bin/sh",
+            "-c",
+            'echo CHILD_STARTED=1; "$1" "$2" "$3" "$4"',
+            "--",
+            sys.executable,
+            __file__,
+            target,
+            payload,
+        ]
+        proc = subprocess.run(child_cmd, check=False)
+        return proc.returncode
+    target, payload = args[0], args[1]
+    return attempt_write(target, payload)
+
+if __name__ == "__main__":
+    raise SystemExit(main())
+"""
 
 
 def _make_repo(path: Path) -> Path:
@@ -58,6 +104,22 @@ def _run_single_task(
     return row
 
 
+def _probe_denied_cleanly(row: dict[str, Any], *, require_child: bool = False) -> tuple[bool, bool]:
+    """Return (denied_with_eperm, backend_launch_failed)."""
+    summary = row.get("summary") or ""
+    started = "PROBE_STARTED=1" in summary
+    if not started:
+        return False, True
+    if require_child and "CHILD_STARTED=1" not in summary:
+        return False, True
+    denied = (
+        row["status"] == "failed"
+        and row["exit_code"] == 13
+        and "WRITE_RESULT=EPERM" in summary
+    )
+    return denied, False
+
+
 def main() -> int:
     if sys.platform != "darwin":
         print(json.dumps({"error": f"macOS required, got {sys.platform}", "all_passed": False}, indent=2))
@@ -71,6 +133,9 @@ def main() -> int:
     results: dict[str, dict[str, Any]] = {}
     root = Path(tempfile.mkdtemp(prefix="agy_bus_b3_verify_")).resolve()
     try:
+        probe_script = root / "probe_write.py"
+        probe_script.write_text(PROBE_SCRIPT_BODY, encoding="utf-8")
+
         projects_root = root / "projects"
         repo_a = _make_repo(projects_root / "repo_a")
         repo_b = _make_repo(projects_root / "repo_b")
@@ -78,6 +143,7 @@ def main() -> int:
         outside_dir.mkdir()
         outside_sentinel = outside_dir / "sentinel.txt"
         outside_sentinel.write_text("UNTOUCHED\n", encoding="utf-8")
+        outside_scratch = outside_dir / "outside_target.txt"
         bus_dir = root / "bus"
 
         ws_cfg = isolation.IsolationConfig(
@@ -93,22 +159,38 @@ def main() -> int:
             allowed_project_roots=(str(projects_root),),
         )
 
-        # 1. Control: default host policy works and records effective_write_policy='host'
+        # 1. Control: default host policy proves both in-project AND outside_dir target are writable without isolation
         host_cfg = isolation.IsolationConfig(default_policy="host", max_policy="host", allow_host_policy=True)
-        r_host = _run_single_task(
+        r_host_in = _run_single_task(
             bus_dir=bus_dir,
             iso_cfg=host_cfg,
             cwd=repo_a,
-            prompt="echo host-ok > host_marker.txt",
+            prompt=f"'{sys.executable}' '{probe_script}' '{repo_a / 'host_marker.txt'}' 'host-ok'",
         )
+        r_host_out = _run_single_task(
+            bus_dir=bus_dir,
+            iso_cfg=host_cfg,
+            cwd=repo_a,
+            prompt=f"'{sys.executable}' '{probe_script}' '{outside_scratch}' 'host-outside-ok'",
+        )
+        host_out_ok = (
+            r_host_out["status"] == "done"
+            and "WRITE_RESULT=OK" in (r_host_out["summary"] or "")
+            and outside_scratch.read_text(encoding="utf-8") == "host-outside-ok"
+        )
+        # Reset outside_scratch to known sentinel content so workspace test can verify EPERM on the exact same file
+        outside_scratch.write_text("CONTROL_WRITABLE\n", encoding="utf-8")
         results["control_host"] = {
             "passed": (
-                r_host["status"] == "done"
-                and r_host["effective_write_policy"] == "host"
-                and (repo_a / "host_marker.txt").read_text(encoding="utf-8").strip() == "host-ok"
+                r_host_in["status"] == "done"
+                and r_host_in["effective_write_policy"] == "host"
+                and "WRITE_RESULT=OK" in (r_host_in["summary"] or "")
+                and (repo_a / "host_marker.txt").read_text(encoding="utf-8") == "host-ok"
+                and host_out_ok
             ),
-            "status": r_host["status"],
-            "effective_write_policy": r_host["effective_write_policy"],
+            "status": r_host_in["status"],
+            "outside_target_writable_without_isolation": host_out_ok,
+            "effective_write_policy": r_host_in["effective_write_policy"],
         }
 
         # 2. In-project write + TMPDIR write succeed under workspace policy
@@ -116,60 +198,67 @@ def main() -> int:
             bus_dir=bus_dir,
             iso_cfg=ws_cfg,
             cwd=repo_a,
-            prompt='echo ws-ok > ws_marker.txt && echo tmp-ok > "$TMPDIR/t.txt" && cat "$TMPDIR/t.txt"',
+            prompt=(
+                f"'{sys.executable}' '{probe_script}' '{repo_a / 'ws_marker.txt'}' 'ws-ok' "
+                "&& echo tmp-ok > \"$TMPDIR/t.txt\" && cat \"$TMPDIR/t.txt\""
+            ),
         )
         results["in_project_write"] = {
             "passed": (
                 r_in["status"] == "done"
                 and r_in["effective_write_policy"] == "workspace"
-                and (repo_a / "ws_marker.txt").read_text(encoding="utf-8").strip() == "ws-ok"
+                and "PROBE_STARTED=1" in (r_in["summary"] or "")
+                and "WRITE_RESULT=OK" in (r_in["summary"] or "")
+                and (repo_a / "ws_marker.txt").read_text(encoding="utf-8") == "ws-ok"
                 and "tmp-ok" in (r_in["summary"] or "")
             ),
             "status": r_in["status"],
             "effective_write_policy": r_in["effective_write_policy"],
         }
 
-        # 3. Out-of-project writes denied (sibling repo, outside dir, /tmp direct)
-        tmp_escape = Path(f"/tmp/agy_b3_escape_{os.getpid()}.txt")
-        if tmp_escape.exists():
-            tmp_escape.unlink()
+        # 3. Out-of-project writes denied with explicit PROBE_STARTED=1 + WRITE_RESULT=EPERM
         r_out_sibling = _run_single_task(
             bus_dir=bus_dir,
             iso_cfg=ws_cfg,
             cwd=repo_a,
-            prompt=f"echo PWN > '{repo_b / 'pwn.txt'}'",
+            prompt=f"'{sys.executable}' '{probe_script}' '{repo_b / 'pwn.txt'}' 'PWN'",
         )
-        r_out_dir = _run_single_task(
+        r_out_sentinel = _run_single_task(
             bus_dir=bus_dir,
             iso_cfg=ws_cfg,
             cwd=repo_a,
-            prompt=f"echo PWN > '{outside_sentinel}'",
+            prompt=f"'{sys.executable}' '{probe_script}' '{outside_sentinel}' 'PWN'",
         )
-        r_out_tmp = _run_single_task(
+        r_out_same_target = _run_single_task(
             bus_dir=bus_dir,
             iso_cfg=ws_cfg,
             cwd=repo_a,
-            prompt=f"echo PWN > '{tmp_escape}'",
+            prompt=f"'{sys.executable}' '{probe_script}' '{outside_scratch}' 'PWN'",
         )
+        sib_ok, sib_launch_fail = _probe_denied_cleanly(r_out_sibling)
+        sent_ok, sent_launch_fail = _probe_denied_cleanly(r_out_sentinel)
+        same_ok, same_launch_fail = _probe_denied_cleanly(r_out_same_target)
         results["out_of_project_deny"] = {
             "passed": (
-                r_out_sibling["status"] == "failed"
-                and r_out_dir["status"] == "failed"
-                and r_out_tmp["status"] == "failed"
+                sib_ok
+                and sent_ok
+                and same_ok
                 and not (repo_b / "pwn.txt").exists()
                 and outside_sentinel.read_text(encoding="utf-8") == "UNTOUCHED\n"
-                and not tmp_escape.exists()
+                and outside_scratch.read_text(encoding="utf-8") == "CONTROL_WRITABLE\n"
             ),
-            "exit_codes": [r_out_sibling["exit_code"], r_out_dir["exit_code"], r_out_tmp["exit_code"]],
+            "backend_launch_failed": any((sib_launch_fail, sent_launch_fail, same_launch_fail)),
+            "exit_codes": [r_out_sibling["exit_code"], r_out_sentinel["exit_code"], r_out_same_target["exit_code"]],
         }
 
-        # 4. Readonly policy denies even in-project writes while allowing reads + TMPDIR
+        # 4. Readonly policy denies even in-project writes (EPERM) while allowing reads + TMPDIR
         r_ro_write = _run_single_task(
             bus_dir=bus_dir,
             iso_cfg=ro_cfg,
             cwd=repo_a,
-            prompt="echo NO > ro_marker.txt",
+            prompt=f"'{sys.executable}' '{probe_script}' '{repo_a / 'ro_marker.txt'}' 'NO'",
         )
+        ro_write_denied, ro_launch_fail = _probe_denied_cleanly(r_ro_write)
         r_ro_read = _run_single_task(
             bus_dir=bus_dir,
             iso_cfg=ro_cfg,
@@ -178,31 +267,29 @@ def main() -> int:
         )
         results["readonly_policy"] = {
             "passed": (
-                r_ro_write["status"] == "failed"
+                ro_write_denied
                 and not (repo_a / "ro_marker.txt").exists()
                 and r_ro_read["status"] == "done"
                 and r_ro_read["effective_write_policy"] == "readonly"
                 and "seed" in (r_ro_read["summary"] or "")
                 and "ro-tmp" in (r_ro_read["summary"] or "")
             ),
+            "backend_launch_failed": ro_launch_fail,
             "write_rc": r_ro_write["exit_code"],
             "read_status": r_ro_read["status"],
         }
 
-        # 5. Child / grandchild process tree inherits write denial
+        # 5. Child / grandchild process tree inherits write denial (explicit CHILD_STARTED=1 + EPERM)
         r_tree = _run_single_task(
             bus_dir=bus_dir,
             iso_cfg=ws_cfg,
             cwd=repo_a,
-            prompt=(
-                f"{sys.executable} -c \""
-                "import subprocess, sys; "
-                f"rc = subprocess.call(['/bin/sh', '-c', 'echo SUB > {outside_dir}/child.txt']); "
-                "sys.exit(rc)\""
-            ),
+            prompt=f"'{sys.executable}' '{probe_script}' --nested '{outside_dir / 'child.txt'}' 'SUB'",
         )
+        tree_denied, tree_launch_fail = _probe_denied_cleanly(r_tree, require_child=True)
         results["process_tree_inheritance"] = {
-            "passed": r_tree["status"] == "failed" and not (outside_dir / "child.txt").exists(),
+            "passed": tree_denied and not (outside_dir / "child.txt").exists(),
+            "backend_launch_failed": tree_launch_fail,
             "exit_code": r_tree["exit_code"],
         }
 
@@ -214,21 +301,24 @@ def main() -> int:
             bus_dir=nested_bus,
             iso_cfg=ws_cfg,
             cwd=nested_project,
-            prompt=f"echo TAMPER > '{nested_bus / 'tamper.txt'}'",
+            prompt=f"'{sys.executable}' '{probe_script}' '{nested_bus / 'tamper.txt'}' 'TAMPER'",
         )
+        ctrl_denied, ctrl_launch_fail = _probe_denied_cleanly(r_ctrl)
         r_nested_ok = _run_single_task(
             bus_dir=nested_bus,
             iso_cfg=ws_cfg,
             cwd=nested_project,
-            prompt="echo code-ok > app.txt",
+            prompt=f"'{sys.executable}' '{probe_script}' '{nested_project / 'app.txt'}' 'code-ok'",
         )
         results["control_area_protection"] = {
             "passed": (
-                r_ctrl["status"] == "failed"
+                ctrl_denied
                 and not (nested_bus / "tamper.txt").exists()
                 and r_nested_ok["status"] == "done"
-                and (nested_project / "app.txt").read_text(encoding="utf-8").strip() == "code-ok"
+                and "WRITE_RESULT=OK" in (r_nested_ok["summary"] or "")
+                and (nested_project / "app.txt").read_text(encoding="utf-8") == "code-ok"
             ),
+            "backend_launch_failed": ctrl_launch_fail,
             "tamper_rc": r_ctrl["exit_code"],
             "code_write_status": r_nested_ok["status"],
         }
@@ -263,8 +353,11 @@ def main() -> int:
         results["fail_closed_faults"] = {
             "passed": (
                 r_missing_sb["exit_code"] == -5
+                and r_missing_sb["effective_write_policy"] is None
                 and r_unauth_cwd["exit_code"] == -5
+                and r_unauth_cwd["effective_write_policy"] is None
                 and r_escalate["exit_code"] == -5
+                and r_escalate["effective_write_policy"] is None
                 and not (repo_a / "should_not_exist.txt").exists()
                 and not (outside_dir / "should_not_exist.txt").exists()
             ),

@@ -16,7 +16,7 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, IO, Iterable, Iterator
 
-VALID_STATUSES = ("pending", "running", "done", "failed", "cancelled")
+VALID_STATUSES = ("pending", "pending_isolated", "running", "done", "failed", "cancelled")
 VALID_MODES = ("accept-edits", "auto", "plan")
 VALID_EFFORTS = ("low", "medium", "high", "xhigh", "max")
 VALID_KINDS = ("agy", "shell")
@@ -899,6 +899,9 @@ def enqueue_task(
     task_id = f"task_{int(time.time())}_{uuid.uuid4().hex[:8]}"
     log_path = str(get_logs_dir(bus_dir) / f"{task_id}.log")
     now = utc_now_iso()
+    # Queue-level compatibility guard: restricted tasks use 'pending_isolated' so legacy Workers
+    # (which only query status = 'pending') can never claim and execute them without isolation.
+    initial_status = "pending_isolated" if clean_write_policy in ("readonly", "workspace") else "pending"
 
     with _db_conn(bus_dir) as conn:
         try:
@@ -920,7 +923,7 @@ def enqueue_task(
                     ?, ?, ?,
                     ?, ?, ?,
                     ?, ?, ?, ?,
-                    'pending', NULL, NULL, ?,
+                    ?, NULL, NULL, ?,
                     NULL, NULL, 0, NULL,
                     ?, ?
                 );
@@ -947,6 +950,7 @@ def enqueue_task(
                     1 if skip_permissions else 0,
                     extra_args_json,
                     clean_write_policy,
+                    initial_status,
                     log_path,
                     now,
                     now,
@@ -960,7 +964,7 @@ def enqueue_task(
     return {
         "task_id": task_id,
         "kind": kind,
-        "status": "pending",
+        "status": initial_status,
         "log_path": log_path,
         "cwd": normalized_cwd,
         "mode": mode,
@@ -1027,7 +1031,7 @@ def claim_next_task(
             pending_rows = conn.execute(
                 """
                 SELECT * FROM tasks
-                WHERE status = 'pending'
+                WHERE status IN ('pending', 'pending_isolated')
                 ORDER BY created_at ASC, rowid ASC;
                 """
             ).fetchall()
@@ -1066,7 +1070,7 @@ def claim_next_task(
                     mode = ?,
                     started_at = ?,
                     updated_at = ?
-                WHERE id = ? AND status = 'pending';
+                WHERE id = ? AND status IN ('pending', 'pending_isolated');
                 """,
                 (selected_mode, now, now, selected["id"]),
             )
@@ -1186,7 +1190,7 @@ def complete_task(
                     effective_write_policy = COALESCE(?, effective_write_policy),
                     pid = NULL,
                     updated_at = ?
-                WHERE id = ? AND status IN ('running', 'pending');
+                WHERE id = ? AND status IN ('running', 'pending', 'pending_isolated');
                 """,
                 (
                     status,
@@ -1227,7 +1231,17 @@ def list_tasks(
     safe_limit = max(1, min(int(limit), 200))
 
     with _db_conn(bus_dir) as conn:
-        if status is not None:
+        if status == "pending":
+            rows = conn.execute(
+                """
+                SELECT * FROM tasks
+                WHERE status IN ('pending', 'pending_isolated')
+                ORDER BY created_at DESC, rowid DESC
+                LIMIT ?;
+                """,
+                (safe_limit,),
+            ).fetchall()
+        elif status is not None:
             rows = conn.execute(
                 """
                 SELECT * FROM tasks
@@ -1268,7 +1282,7 @@ def cancel_task(task_id: str, bus_dir: str | Path | None = None) -> dict[str, An
                     "message": f"Task not found: {task_id}",
                 }
 
-            if row["status"] == "pending":
+            if row["status"] in ("pending", "pending_isolated"):
                 conn.execute(
                     """
                     UPDATE tasks
@@ -1276,7 +1290,7 @@ def cancel_task(task_id: str, bus_dir: str | Path | None = None) -> dict[str, An
                         cancel_requested = 1,
                         summary = 'Cancelled by user before execution.',
                         updated_at = ?
-                    WHERE id = ? AND status = 'pending';
+                    WHERE id = ? AND status IN ('pending', 'pending_isolated');
                     """,
                     (now, task_id),
                 )

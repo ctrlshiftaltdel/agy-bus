@@ -643,3 +643,315 @@ def test_p1_6_doctor_prefers_online_worker_isolation_and_marks_offline(
     assert doc_online["isolation"]["default_policy"] == "workspace"
     assert doc_online["isolation"]["enforced_by_default"] is True
     assert doc_online["local_isolation_probe"]["default_policy"] == "host"
+
+
+def test_r2_p0_1_cache_root_symlink_boundary_both_levels_and_normal_reuse(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(isolation.sys, "platform", "darwin")
+    repo = _make_git_repo(tmp_path / "repo")
+    proj_cid = worker.project_cache_id(str(repo))
+
+    fake_sb = tmp_path / "fake_sb"
+    fake_sb.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+    fake_sb.chmod(0o755)
+
+    # Level 1: <bus_dir>/cache is a symlink pointing outside bus_dir
+    outside_1 = tmp_path / "outside_cache_1"
+    outside_1.mkdir()
+    sentinel_1 = outside_1 / "keep.txt"
+    sentinel_1.write_text("KEEP1", encoding="utf-8")
+    bus_1 = tmp_path / "bus_sym_l1"
+    bus_1.mkdir()
+    (bus_1 / "cache").symlink_to(outside_1)
+
+    cfg_1 = worker.WorkerConfig(
+        bus_dir=bus_1,
+        notify=False,
+        isolation=isolation.IsolationConfig(
+            default_policy="workspace",
+            max_policy="workspace",
+            allow_host_policy=False,
+            allowed_project_roots=(str(repo),),
+            sandbox_exec_bin=str(fake_sb),
+        ),
+    )
+    with pytest.raises(worker.ManagedEnvError, match="symlink"):
+        worker.build_task_env(str(repo), cfg_1)
+
+    task_tmp_1 = bus_1 / "task_tmp" / "t1"
+    task_tmp_1.mkdir(parents=True)
+    with pytest.raises(isolation.IsolationError, match="symlink"):
+        isolation.build_sbpl_profile(
+            policy="workspace",
+            project_root=repo,
+            task_tmp_dir=task_tmp_1,
+            bus_dir=bus_1,
+            writable_cache_dirs=(bus_1 / "cache" / proj_cid,),
+        )
+
+    db.init_db(bus_1)
+    t1 = db.enqueue_task(prompt="echo hi", cwd=str(repo), kind="shell", bus_dir=bus_1)
+    c1 = db.claim_next_task(bus_dir=bus_1)
+    assert c1 is not None
+    worker.AgyBusWorker(cfg_1).execute_task(c1)
+    r1 = db.get_task(t1["task_id"], bus_dir=bus_1)
+    assert r1 is not None and r1["status"] == "failed" and r1["exit_code"] in (-4, -5)
+    assert r1["effective_write_policy"] is None
+    assert list(outside_1.iterdir()) == [sentinel_1]
+    assert sentinel_1.read_text(encoding="utf-8") == "KEEP1"
+
+    # Level 2: <bus_dir>/cache/<project_id> is a symlink pointing outside bus_dir
+    outside_2 = tmp_path / "outside_cache_2"
+    outside_2.mkdir()
+    sentinel_2 = outside_2 / "keep.txt"
+    sentinel_2.write_text("KEEP2", encoding="utf-8")
+    bus_2 = tmp_path / "bus_sym_l2"
+    (bus_2 / "cache").mkdir(parents=True)
+    (bus_2 / "cache" / proj_cid).symlink_to(outside_2)
+
+    cfg_2 = worker.WorkerConfig(
+        bus_dir=bus_2,
+        notify=False,
+        isolation=isolation.IsolationConfig(
+            default_policy="workspace",
+            max_policy="workspace",
+            allow_host_policy=False,
+            allowed_project_roots=(str(repo),),
+            sandbox_exec_bin=str(fake_sb),
+        ),
+    )
+    with pytest.raises(worker.ManagedEnvError, match="symlink"):
+        worker.build_task_env(str(repo), cfg_2)
+
+    task_tmp_2 = bus_2 / "task_tmp" / "t2"
+    task_tmp_2.mkdir(parents=True)
+    with pytest.raises(isolation.IsolationError, match="symlink"):
+        isolation.build_sbpl_profile(
+            policy="workspace",
+            project_root=repo,
+            task_tmp_dir=task_tmp_2,
+            bus_dir=bus_2,
+            writable_cache_dirs=(bus_2 / "cache" / proj_cid,),
+        )
+
+    db.init_db(bus_2)
+    t2 = db.enqueue_task(prompt="echo hi", cwd=str(repo), kind="shell", bus_dir=bus_2)
+    c2 = db.claim_next_task(bus_dir=bus_2)
+    assert c2 is not None
+    worker.AgyBusWorker(cfg_2).execute_task(c2)
+    r2 = db.get_task(t2["task_id"], bus_dir=bus_2)
+    assert r2 is not None and r2["status"] == "failed" and r2["exit_code"] in (-4, -5)
+    assert r2["effective_write_policy"] is None
+    assert list(outside_2.iterdir()) == [sentinel_2]
+    assert sentinel_2.read_text(encoding="utf-8") == "KEEP2"
+
+    # Normal bus cache root works and is reused across builds
+    bus_ok = tmp_path / "bus_ok_cache"
+    cfg_ok = worker.WorkerConfig(bus_dir=bus_ok, notify=False)
+    env_ok_1, _ = worker.build_task_env(str(repo), cfg_ok)
+    env_ok_2, _ = worker.build_task_env(str(repo), cfg_ok)
+    assert env_ok_1["GOPATH"] == env_ok_2["GOPATH"]
+    expected_cache = bus_ok.resolve() / "cache" / proj_cid
+    assert env_ok_1["GOPATH"] == str(expected_cache / "go" / "path")
+    task_tmp_ok = bus_ok / "task_tmp" / "tok"
+    task_tmp_ok.mkdir(parents=True)
+    sbpl_ok = isolation.build_sbpl_profile(
+        policy="workspace",
+        project_root=repo,
+        task_tmp_dir=task_tmp_ok,
+        bus_dir=bus_ok,
+        writable_cache_dirs=(expected_cache,),
+    )
+    assert f'(allow file-write* (subpath "{os.path.realpath(str(expected_cache))}"))' in sbpl_ok
+
+
+def test_r2_p0_2_restricted_task_cannot_be_claimed_by_legacy_worker_and_survives_rollback(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    bus_dir = tmp_path / "bus_compat"
+    repo = _make_git_repo(tmp_path / "repo")
+    monkeypatch.setenv("AGY_BUS_DIR", str(bus_dir))
+    db.init_db(bus_dir)
+
+    # 1. New MCP + legacy Worker (fresh heartbeat WITHOUT 'isolation' capability)
+    db.write_capabilities(
+        {
+            "worker_pid": 99999,
+            "heartbeat_at": db.utc_now_iso(),
+            "platform": "Darwin",
+        },
+        bus_dir=bus_dir,
+    )
+    resp = asyncio.run(
+        mcp_server.run_host_command(
+            command="echo secret",
+            cwd=str(repo),
+            write_policy="readonly",
+            wait_seconds=5,
+        )
+    )
+    assert resp["status"] == "pending_isolated"
+    assert "does not support write isolation" in (resp.get("hint") or "")
+    tid_ro = resp["task_id"]
+
+    # Simulate legacy a468468 Worker claim query: WHERE status = 'pending'
+    conn = db.connect_db(bus_dir)
+    try:
+        legacy_claimable = conn.execute(
+            "SELECT id FROM tasks WHERE status = 'pending' ORDER BY created_at ASC, rowid ASC;"
+        ).fetchall()
+    finally:
+        conn.close()
+    assert legacy_claimable == []
+
+    # list_tasks(status='pending') still surfaces pending_isolated tasks, and cancel_task works
+    pending_list = db.list_tasks(status="pending", bus_dir=bus_dir)
+    assert any(t["id"] == tid_ro for t in pending_list)
+    cancel_res = db.cancel_task(tid_ro, bus_dir=bus_dir)
+    assert cancel_res["cancelled"] is True and cancel_res["status"] == "cancelled"
+
+    # 2. Enqueue while compatible Worker is online, then roll back to legacy Worker
+    t_ws = db.enqueue_task(
+        prompt="echo rolled-back",
+        cwd=str(repo),
+        kind="shell",
+        write_policy="workspace",
+        bus_dir=bus_dir,
+    )
+    assert t_ws["status"] == "pending_isolated"
+    # Legacy recover_stale_tasks and legacy SELECT WHERE status='pending' must leave it untouched
+    assert db.recover_stale_tasks(bus_dir=bus_dir) == 0
+    conn = db.connect_db(bus_dir)
+    try:
+        legacy_rows = conn.execute("SELECT id FROM tasks WHERE status = 'pending';").fetchall()
+    finally:
+        conn.close()
+    assert legacy_rows == []
+    assert db.get_task(t_ws["task_id"], bus_dir=bus_dir)["status"] == "pending_isolated"
+
+    # 3. Compatible new Worker claims and executes pending_isolated cleanly
+    monkeypatch.setattr(isolation.sys, "platform", "darwin")
+    fake_sb = tmp_path / "fake_sb_exec"
+    fake_sb.write_text("#!/bin/sh\nshift 2\nexec \"$@\"\n", encoding="utf-8")
+    fake_sb.chmod(0o755)
+    claimed = db.claim_next_task(bus_dir=bus_dir)
+    assert claimed is not None and claimed["id"] == t_ws["task_id"]
+    w = worker.AgyBusWorker(
+        worker.WorkerConfig(
+            bus_dir=bus_dir,
+            notify=False,
+            isolation=isolation.IsolationConfig(
+                default_policy="workspace",
+                max_policy="workspace",
+                allow_host_policy=False,
+                allowed_project_roots=(str(repo),),
+                sandbox_exec_bin=str(fake_sb),
+            ),
+        )
+    )
+    w.execute_task(claimed)
+    done = db.get_task(t_ws["task_id"], bus_dir=bus_dir)
+    assert done is not None and done["status"] == "done"
+    assert done["effective_write_policy"] == "workspace"
+    assert "rolled-back" in (done["summary"] or "")
+
+
+def test_r2_p1_3_backend_checked_before_tmpdir_and_readonly_never_touches_external_paths(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    bus_dir = tmp_path / "bus_p1_3"
+    repo = _make_git_repo(tmp_path / "repo")
+    ext_tmp_missing_backend = tmp_path / "ext_tmp_should_not_exist"
+    ext_gp_missing_backend = tmp_path / "ext_gp_should_not_exist"
+
+    # 1. Missing backend + readonly + non-existent explicit TMPDIR/GOPATH:
+    # must fail with -5, NOT create external dirs, and NOT record effective_write_policy='readonly'
+    cfg_missing = worker.WorkerConfig(
+        bus_dir=bus_dir,
+        notify=False,
+        tmpdir=str(ext_tmp_missing_backend),
+        gopath=str(ext_gp_missing_backend),
+        isolation=isolation.IsolationConfig(
+            default_policy="readonly",
+            max_policy="readonly",
+            allow_host_policy=False,
+            allowed_project_roots=(str(repo),),
+            sandbox_exec_bin=str(tmp_path / "missing-sandbox-exec"),
+        ),
+    )
+    t1 = db.enqueue_task(prompt="echo hi", cwd=str(repo), kind="shell", write_policy="readonly", bus_dir=bus_dir)
+    c1 = db.claim_next_task(bus_dir=bus_dir)
+    assert c1 is not None
+    worker.AgyBusWorker(cfg_missing).execute_task(c1)
+    r1 = db.get_task(t1["task_id"], bus_dir=bus_dir)
+    assert r1 is not None and r1["status"] == "failed" and r1["exit_code"] == -5
+    assert r1["effective_write_policy"] is None
+    assert not ext_tmp_missing_backend.exists()
+    assert not ext_gp_missing_backend.exists()
+
+    # 2. Normal readonly execution with working backend:
+    # uses private task_tmp, records effective_write_policy='readonly', never touches external TMPDIR/GOPATH
+    monkeypatch.setattr(isolation.sys, "platform", "darwin")
+    fake_sb = tmp_path / "fake_sb_pass"
+    fake_sb.write_text("#!/bin/sh\nshift 2\nexec \"$@\"\n", encoding="utf-8")
+    fake_sb.chmod(0o755)
+    ext_tmp_ro = tmp_path / "ext_tmp_ro_unused"
+    ext_gp_ro = tmp_path / "ext_gp_ro_unused"
+    cfg_ro = worker.WorkerConfig(
+        bus_dir=bus_dir,
+        notify=False,
+        tmpdir=str(ext_tmp_ro),
+        gopath=str(ext_gp_ro),
+        isolation=isolation.IsolationConfig(
+            default_policy="readonly",
+            max_policy="readonly",
+            allow_host_policy=False,
+            allowed_project_roots=(str(repo),),
+            sandbox_exec_bin=str(fake_sb),
+        ),
+    )
+    t2 = db.enqueue_task(
+        prompt='echo "TMP=$TMPDIR"',
+        cwd=str(repo),
+        kind="shell",
+        write_policy="readonly",
+        bus_dir=bus_dir,
+    )
+    c2 = db.claim_next_task(bus_dir=bus_dir)
+    assert c2 is not None
+    worker.AgyBusWorker(cfg_ro).execute_task(c2)
+    r2 = db.get_task(t2["task_id"], bus_dir=bus_dir)
+    assert r2 is not None and r2["status"] == "done"
+    assert r2["effective_write_policy"] == "readonly"
+    assert f"task_tmp/{t2['task_id']}" in (r2["summary"] or "")
+    assert not ext_tmp_ro.exists()
+    assert not ext_gp_ro.exists()
+
+
+def test_r2_p1_4_cleanup_private_task_tmp_reports_real_result_and_warns_on_failure(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    bus_dir = tmp_path / "bus_cleanup"
+    tid = "task_cleanup_01"
+    tmp_dir, ident = isolation.create_private_task_tmp(bus_dir, tid)
+    assert tmp_dir.is_dir()
+
+    def _boom(_path):  # type: ignore[no-untyped-def]
+        raise PermissionError("simulated rmtree failure")
+
+    monkeypatch.setattr(isolation.shutil, "rmtree", _boom)
+    with caplog.at_level("WARNING", logger="agy_bus.isolation"):
+        ok_fail = isolation.cleanup_private_task_tmp(bus_dir, tid, ident)
+    assert ok_fail is False
+    assert tmp_dir.is_dir()
+    assert any("Failed to clean up private task_tmp" in rec.message for rec in caplog.records)
+
+    monkeypatch.undo()
+    assert isolation.cleanup_private_task_tmp(bus_dir, tid, ident) is True
+    assert not tmp_dir.exists()

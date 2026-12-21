@@ -426,11 +426,35 @@ def _check_managed_path(
     return str(target)
 
 
+def _resolve_trusted_project_cache_root(bus_dir: Path, project_root: Path) -> tuple[Path, Path]:
+    """Verify `<bus_dir>/cache` and `<bus_dir>/cache/<project_id>` stay strictly inside trusted bus_dir."""
+    bus_real = Path(os.path.realpath(str(bus_dir)))
+    cache_base = bus_real / "cache"
+    if cache_base.is_symlink():
+        raise ManagedEnvError(f"Bus cache root is a symlink: {cache_base}")
+    if cache_base.exists() and not cache_base.is_dir():
+        raise ManagedEnvError(f"Bus cache root exists and is not a directory: {cache_base}")
+    if not _is_path_within(cache_base, bus_real):
+        raise ManagedEnvError(f"Bus cache root escapes trusted bus_dir: {cache_base}")
+
+    proj_cache = cache_base / project_cache_id(project_root)
+    if proj_cache.is_symlink():
+        raise ManagedEnvError(f"Project cache root is a symlink: {proj_cache}")
+    if proj_cache.exists() and not proj_cache.is_dir():
+        raise ManagedEnvError(f"Project cache root exists and is not a directory: {proj_cache}")
+    if not _is_path_within(proj_cache, cache_base) or not _is_path_within(proj_cache, bus_real):
+        raise ManagedEnvError(f"Project cache root escapes trusted bus_dir: {proj_cache}")
+    return bus_real, proj_cache
+
+
 def build_task_env(
     cwd: str,
     config: WorkerConfig,
     base_env: dict[str, str] | None = None,
     configured_root: str | Path | None = None,
+    *,
+    override_tmpdir: str | Path | None = None,
+    skip_go_cache_setup: bool = False,
 ) -> tuple[dict[str, str], list[str]]:
     """Construct an isolated per-task environment dict with managed Go cache and TMPDIR paths.
 
@@ -440,8 +464,19 @@ def build_task_env(
     env = dict(os.environ if base_env is None else base_env)
     notices: list[str] = []
 
+    if skip_go_cache_setup:
+        if override_tmpdir is None:
+            raise ManagedEnvError("override_tmpdir is required when skip_go_cache_setup=True")
+        tmp_path = Path(override_tmpdir)
+        env["GOPATH"] = str(tmp_path / "gopath")
+        env["GOMODCACHE"] = str(tmp_path / "gopath" / "pkg" / "mod")
+        env["GOCACHE"] = str(tmp_path / "gocache")
+        env["TMPDIR"] = str(tmp_path)
+        env["GOTMPDIR"] = str(tmp_path)
+        return env, notices
+
     project_root = Path(db.resolve_project_root(cwd, configured_root=configured_root))
-    cache_root = config.bus_dir.resolve() / "cache" / project_cache_id(project_root)
+    bus_real, cache_root = _resolve_trusted_project_cache_root(config.bus_dir, project_root)
 
     temp_root = project_root / ".temp"
     if temp_root.is_symlink() and not _is_path_within(temp_root, project_root):
@@ -459,7 +494,7 @@ def build_task_env(
     elif proj_gopath.exists() or proj_gopath.is_symlink():
         final_gopath = _check_managed_path(proj_gopath, project_root, "GOPATH", must_exist=False)
     else:
-        final_gopath = _check_managed_path(cache_root / "go" / "path", cache_root, "GOPATH", must_exist=False)
+        final_gopath = _check_managed_path(cache_root / "go" / "path", bus_real, "GOPATH", must_exist=False)
 
     if config.gomodcache:
         explicit_modcache = Path(os.path.expanduser(config.gomodcache))
@@ -472,7 +507,7 @@ def build_task_env(
             raise ManagedEnvError("Cannot derive GOMODCACHE from empty GOPATH")
         derived_mod = Path(first_gopath) / "pkg" / "mod"
         mod_root = project_root if _is_path_within(Path(first_gopath), project_root) else (
-            cache_root if _is_path_within(Path(first_gopath), cache_root) else None
+            bus_real if _is_path_within(Path(first_gopath), cache_root) else None
         )
         final_gomodcache = _check_managed_path(derived_mod, mod_root, "GOMODCACHE", must_exist=False)
 
@@ -484,9 +519,11 @@ def build_task_env(
     elif proj_gocache.exists() or proj_gocache.is_symlink():
         final_gocache = _check_managed_path(proj_gocache, project_root, "GOCACHE", must_exist=False)
     else:
-        final_gocache = _check_managed_path(cache_root / "go" / "build", cache_root, "GOCACHE", must_exist=False)
+        final_gocache = _check_managed_path(cache_root / "go" / "build", bus_real, "GOCACHE", must_exist=False)
 
-    if config.tmpdir:
+    if override_tmpdir is not None:
+        final_tmpdir = str(override_tmpdir)
+    elif config.tmpdir:
         explicit_tmp = Path(os.path.expanduser(config.tmpdir))
         final_tmpdir = _check_managed_path(explicit_tmp, None, "TMPDIR", must_exist=True)
         if not _is_path_within(explicit_tmp, project_root) and not _is_path_within(explicit_tmp, cache_root):
@@ -494,7 +531,7 @@ def build_task_env(
     elif proj_tmp.exists() or proj_tmp.is_symlink():
         final_tmpdir = _check_managed_path(proj_tmp, project_root, "TMPDIR", must_exist=True)
     else:
-        final_tmpdir = _check_managed_path(cache_root / "tmp", cache_root, "TMPDIR", must_exist=True)
+        final_tmpdir = _check_managed_path(cache_root / "tmp", bus_real, "TMPDIR", must_exist=True)
 
     env["GOPATH"] = final_gopath
     env["GOMODCACHE"] = final_gomodcache
@@ -1502,40 +1539,39 @@ class AgyBusWorker:
                 summary = truncate_summary(note)
             else:
                 project_root = db.resolve_project_root(cwd)
-                effective_policy = isolation.resolve_effective_policy(
+                resolved_policy = isolation.resolve_effective_policy(
                     task.get("write_policy"),
                     project_root,
                     self.config.isolation,
                     cwd=cwd,
                 )
-                db.set_task_effective_write_policy(
-                    task_id,
-                    effective_policy,
-                    bus_dir=self.config.bus_dir,
-                )
-                task_env, env_notices = build_task_env(cwd, self.config)
-                for env_notice in env_notices:
-                    logger.info("Task %s env notice: %s", task_id, env_notice)
-                    _append_log(f"[env] {env_notice}\n", force=True)
 
                 launch_cmd = cmd
-                if effective_policy in ("readonly", "workspace"):
-                    isolation.check_isolation_backend_ready(effective_policy, self.config.isolation)
+                if resolved_policy in ("readonly", "workspace"):
+                    # Check backend readiness BEFORE creating any directories or touching external paths.
+                    isolation.check_isolation_backend_ready(resolved_policy, self.config.isolation)
+                    writable_cache_dirs: tuple[Path, ...] = ()
+                    if resolved_policy == "workspace":
+                        _bus_real, cache_root = _resolve_trusted_project_cache_root(
+                            self.config.bus_dir,
+                            Path(project_root),
+                        )
+                        writable_cache_dirs = (cache_root,)
                     task_tmp_dir, task_tmp_identity = isolation.create_private_task_tmp(
                         self.config.bus_dir,
                         task_id,
                     )
-                    task_env["TMPDIR"] = str(task_tmp_dir)
-                    task_env["GOTMPDIR"] = str(task_tmp_dir)
-                    if effective_policy == "readonly":
+                    task_env, env_notices = build_task_env(
+                        cwd,
+                        self.config,
+                        override_tmpdir=task_tmp_dir,
+                        skip_go_cache_setup=(resolved_policy == "readonly"),
+                    )
+                    if resolved_policy == "readonly":
                         task_env["GIT_OPTIONAL_LOCKS"] = "0"
-                    writable_cache_dirs: tuple[Path, ...] = ()
-                    if effective_policy == "workspace":
-                        cache_root = self.config.bus_dir.resolve() / "cache" / project_cache_id(project_root)
-                        writable_cache_dirs = (cache_root,)
                     launch_cmd, _sbpl = isolation.wrap_command_with_isolation(
                         cmd,
-                        policy=effective_policy,
+                        policy=resolved_policy,
                         project_root=project_root,
                         task_tmp_dir=task_tmp_dir,
                         bus_dir=self.config.bus_dir,
@@ -1544,14 +1580,20 @@ class AgyBusWorker:
                         extra_deny_dirs=(Path(__file__).resolve().parents[2],),
                     )
                     _append_log(
-                        f"[isolation] policy={effective_policy} project_root={project_root} task_tmp={task_tmp_dir}\n",
+                        f"[isolation] policy={resolved_policy} project_root={project_root} task_tmp={task_tmp_dir}\n",
                         force=True,
                     )
+                else:
+                    task_env, env_notices = build_task_env(cwd, self.config)
+
+                for env_notice in env_notices:
+                    logger.info("Task %s env notice: %s", task_id, env_notice)
+                    _append_log(f"[env] {env_notice}\n", force=True)
 
                 if not is_shell and task.get("mode") != "plan":
                     start_git_head = _get_git_head(
                         cwd,
-                        effective_policy=effective_policy,
+                        effective_policy=resolved_policy,
                         project_root=project_root,
                         task_tmp_dir=task_tmp_dir,
                         bus_dir=self.config.bus_dir,
@@ -1607,6 +1649,13 @@ class AgyBusWorker:
                             errors="replace",
                             bufsize=1,
                             start_new_session=True,
+                        )
+                    if effective_policy is None:
+                        effective_policy = resolved_policy
+                        db.set_task_effective_write_policy(
+                            task_id,
+                            effective_policy,
+                            bus_dir=self.config.bus_dir,
                         )
                     db.set_task_pid(task_id, proc.pid, bus_dir=self.config.bus_dir)
 

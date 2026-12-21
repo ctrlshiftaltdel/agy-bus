@@ -393,7 +393,13 @@ async def run_host_command(
     )
     safe_wait = max(0, min(int(wait_seconds), 30))
     if safe_wait > 0:
-        resp = await get_task_status(result["task_id"], wait_seconds=safe_wait)
+        effective_wait = safe_wait
+        if result["status"] == "pending_isolated":
+            caps = db.read_capabilities()
+            worker_alive, _ = _compute_worker_liveness(caps)
+            if worker_alive and not (caps and isinstance(caps.get("isolation"), dict)):
+                effective_wait = 0
+        resp = await get_task_status(result["task_id"], wait_seconds=effective_wait)
         if read_only_downgraded:
             resp["read_only_downgraded"] = True
             resp["read_only_reason"] = readonly_reason or "command not in verified read-only allowlist"
@@ -428,7 +434,7 @@ async def get_task_status(
     safe_wait = max(0, min(int(wait_seconds), 30))
     deadline = call_start + safe_wait
     task = db.get_task(task_id)
-    while task is not None and task["status"] in ("pending", "running") and time.monotonic() < deadline:
+    while task is not None and task["status"] in ("pending", "pending_isolated", "running") and time.monotonic() < deadline:
         await asyncio.sleep(0.15)
         task = db.get_task(task_id)
 
@@ -479,10 +485,16 @@ async def get_task_status(
         }
     )
 
-    if task["status"] == "pending":
-        worker_alive, _ = _compute_worker_liveness(db.read_capabilities())
+    if task["status"] in ("pending", "pending_isolated"):
+        caps = db.read_capabilities()
+        worker_alive, _ = _compute_worker_liveness(caps)
         if not worker_alive:
             response["hint"] = "Task is pending and background Worker heartbeat appears stale/offline. Run `agy-bus doctor` or `agy-bus restart`."
+        elif task["status"] == "pending_isolated" and not (caps and isinstance(caps.get("isolation"), dict)):
+            response["hint"] = (
+                f"Task requires write_policy={task.get('write_policy')!r} and is waiting in 'pending_isolated' "
+                "because the running Worker does not support write isolation. Upgrade/restart the Worker."
+            )
         else:
             response["hint"] = "Task is queued (waiting for worker slot or same-cwd mutex). Call get_task_status with wait_seconds=12."
     elif task["status"] == "running":
@@ -535,7 +547,7 @@ async def get_task_status(
 def list_tasks(
     limit: Annotated[int, Field(description="Maximum number of tasks to return (1..200).")] = 10,
     status: Annotated[
-        Literal["", "pending", "running", "done", "failed", "cancelled"],
+        Literal["", "pending", "pending_isolated", "running", "done", "failed", "cancelled"],
         Field(description="Optional status filter; leave empty to list all statuses."),
     ] = "",
 ) -> list[dict[str, Any]]:

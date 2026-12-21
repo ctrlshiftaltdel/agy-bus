@@ -3,12 +3,15 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+import logging
 import os
 from pathlib import Path
 import shutil
 import stat
 import sys
 from typing import Any
+
+logger = logging.getLogger("agy_bus.isolation")
 
 VALID_WRITE_POLICIES = ("readonly", "workspace", "host")
 POLICY_RANK: dict[str, int] = {
@@ -415,8 +418,18 @@ def cleanup_private_task_tmp(
             return False
         if (st.st_dev, st.st_ino) != expected_identity:
             return False
-        shutil.rmtree(parent / task_id, ignore_errors=True)
-        return True
+        target = parent / task_id
+        had_error = False
+        try:
+            shutil.rmtree(target)
+        except OSError as exc:
+            had_error = True
+            logger.warning("Failed to clean up private task_tmp %s: %s", target, exc)
+        if target.exists():
+            if not had_error:
+                logger.warning("Private task_tmp still exists after cleanup: %s", target)
+            return False
+        return not had_error
     finally:
         os.close(parent_fd)
 
@@ -454,12 +467,44 @@ def build_sbpl_profile(
         '(allow file-write* (literal "/dev/null") (literal "/dev/zero") (literal "/dev/tty") (literal "/dev/dtracehelper"))',
     ]
 
+    validated_cache_dirs: list[str] = []
+    if policy == "workspace" and writable_cache_dirs:
+        bus_real_path = Path(real_bus)
+        bus_cache_base = bus_real_path / "cache"
+        if bus_cache_base.is_symlink():
+            raise IsolationError(f"Refusing symlink bus cache root: {bus_cache_base}")
+        real_bus_cache = os.path.realpath(str(bus_cache_base))
+        for cache_dir in writable_cache_dirs:
+            raw_cache = Path(os.path.expanduser(str(cache_dir)))
+            if raw_cache.is_symlink():
+                raise IsolationError(f"Refusing symlink writable cache directory: {raw_cache}")
+            # Check intermediate components when lexically under bus_dir or real_bus
+            for anchor in (Path(os.path.expanduser(str(bus_dir))), bus_real_path):
+                try:
+                    rel = raw_cache.relative_to(anchor)
+                except ValueError:
+                    continue
+                cur = anchor
+                for part in rel.parts:
+                    cur = cur / part
+                    if cur.is_symlink():
+                        raise IsolationError(f"Refusing symlink component in cache path: {cur}")
+            real_cache = os.path.realpath(str(raw_cache))
+            if real_cache in (real_bus, real_bus_cache):
+                raise IsolationError(f"Refusing overly broad cache directory: {real_cache}")
+            in_project = _is_within_root(Path(real_cache), Path(real_project))
+            in_bus_cache = _is_within_root(Path(real_cache), Path(real_bus_cache)) and _is_within_root(
+                Path(real_cache), bus_real_path
+            )
+            if not (in_project or in_bus_cache):
+                raise IsolationError(
+                    f"Writable cache directory resolves outside project and trusted bus cache: {real_cache}"
+                )
+            validated_cache_dirs.append(real_cache)
+
     if policy == "workspace":
         lines.append(f'(allow file-write* (subpath "{_sbpl_escape(real_project)}"))')
-        for cache_dir in writable_cache_dirs:
-            real_cache = os.path.realpath(str(cache_dir))
-            if real_cache == real_bus:
-                raise IsolationError("Refusing to grant write access to entire bus_dir as cache")
+        for real_cache in validated_cache_dirs:
             lines.append(f'(allow file-write* (subpath "{_sbpl_escape(real_cache)}"))')
 
     # Protect Worker control plane even if project_root contains bus_dir (e.g. agy-bus itself).
@@ -471,8 +516,7 @@ def build_sbpl_profile(
             lines.append(f'(deny file-write* (subpath "{_sbpl_escape(real_deny)}"))')
 
     if policy == "workspace":
-        for cache_dir in writable_cache_dirs:
-            real_cache = os.path.realpath(str(cache_dir))
+        for real_cache in validated_cache_dirs:
             if _is_within_root(Path(real_cache), Path(real_bus)) and real_cache != real_bus:
                 lines.append(f'(allow file-write* (subpath "{_sbpl_escape(real_cache)}"))')
 
