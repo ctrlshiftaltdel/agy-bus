@@ -1044,38 +1044,65 @@ def test_r3_p1_1_fresh_bus_workspace_initializes_project_cache_root_safely(
     assert f'(allow file-write* (subpath "{os.path.realpath(str(bus_ok / "cache"))}"))' not in sbpl_text
 
 
-def test_r3_p1_2_cross_project_cache_symlink_within_same_bus_rejected(tmp_path: Path) -> None:
-    bus_dir = tmp_path / "bus_cross_proj"
-    repo_a = _make_git_repo(tmp_path / "repo_a")
-    repo_b = _make_git_repo(tmp_path / "repo_b")
+def test_r3_p1_2_cross_project_cache_symlink_within_same_bus_rejected(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Reject cross-project cache symlinks for both external and in-worktree bus layouts with zero probes in B."""
+    real_ntf = worker.tempfile.NamedTemporaryFile
 
-    cid_a = worker.project_cache_id(str(repo_a))
-    cid_b = worker.project_cache_id(str(repo_b))
-    assert cid_a != cid_b
+    for layout in ("external_bus", "in_worktree_bus"):
+        base = tmp_path / layout
+        repo_a = _make_git_repo(base / "repo_a")
+        repo_b = _make_git_repo(base / "repo_b")
+        bus_dir = (base / "bus") if layout == "external_bus" else (repo_a / ".agy_bus")
+        override_tmp = base / "override_tmp"
+        override_tmp.mkdir(parents=True)
 
-    cache_a = bus_dir / "cache" / cid_a
-    cache_b = bus_dir / "cache" / cid_b
-    cache_a.mkdir(parents=True)
-    (cache_b / "go").mkdir(parents=True)
-    (cache_b / "tmp").mkdir(parents=True)
-    sentinel_go = cache_b / "go" / "sentinel.txt"
-    sentinel_tmp = cache_b / "tmp" / "sentinel.txt"
-    sentinel_go.write_text("KEEP_B_GO", encoding="utf-8")
-    sentinel_tmp.write_text("KEEP_B_TMP", encoding="utf-8")
+        cid_a = worker.project_cache_id(str(repo_a))
+        cid_b = worker.project_cache_id(str(repo_b))
+        assert cid_a != cid_b
 
-    cfg = worker.WorkerConfig(bus_dir=bus_dir, notify=False)
+        cache_a = bus_dir / "cache" / cid_a
+        cache_b = bus_dir / "cache" / cid_b
+        cache_b.mkdir(parents=True)
+        (cache_b / "go").mkdir()
+        (cache_b / "tmp").mkdir()
+        sentinel_b = cache_b / "sentinel.txt"
+        sentinel_b.write_text("KEEP_B", encoding="utf-8")
 
-    # 1. cache/<repo_a>/go -> cache/<repo_b>/go must be rejected
-    (cache_a / "go").symlink_to(cache_b / "go")
-    with pytest.raises(worker.ManagedEnvError, match="outside managed root"):
-        worker.build_task_env(str(repo_a), cfg)
-    assert list((cache_b / "go").iterdir()) == [sentinel_go]
-    assert sentinel_go.read_text(encoding="utf-8") == "KEEP_B_GO"
+        probes_in_b: list[str] = []
 
-    # 2. cache/<repo_a>/tmp -> cache/<repo_b>/tmp must be rejected before mkdir/probe
-    (cache_a / "go").unlink()
-    (cache_a / "tmp").symlink_to(cache_b / "tmp")
-    with pytest.raises(worker.ManagedEnvError, match="outside managed root"):
-        worker.build_task_env(str(repo_a), cfg)
-    assert list((cache_b / "tmp").iterdir()) == [sentinel_tmp]
-    assert sentinel_tmp.read_text(encoding="utf-8") == "KEEP_B_TMP"
+        def _spy_ntf(*args, **kwargs):  # type: ignore[no-untyped-def]
+            probe_dir = kwargs.get("dir")
+            if probe_dir is not None and worker._is_path_within(Path(str(probe_dir)), cache_b):
+                probes_in_b.append(str(probe_dir))
+            return real_ntf(*args, **kwargs)
+
+        monkeypatch.setattr(worker.tempfile, "NamedTemporaryFile", _spy_ntf)
+        cfg = worker.WorkerConfig(bus_dir=bus_dir, notify=False)
+
+        symlink_cases = [
+            (Path("go"), cache_b / "go", True),
+            (Path("go") / "path", cache_b / "go", True),
+            (Path("go") / "build", cache_b / "go", True),
+            (Path("go") / "path" / "pkg" / "mod", cache_b, True),
+            (Path("tmp"), cache_b / "tmp", False),
+        ]
+
+        for rel_link, target, test_override in symlink_cases:
+            if cache_a.exists():
+                import shutil
+                shutil.rmtree(cache_a)
+            link_path = cache_a / rel_link
+            link_path.parent.mkdir(parents=True, exist_ok=True)
+            link_path.symlink_to(target)
+
+            with pytest.raises(worker.ManagedEnvError, match="outside managed root"):
+                worker.build_task_env(str(repo_a), cfg)
+            if test_override:
+                with pytest.raises(worker.ManagedEnvError, match="outside managed root"):
+                    worker.build_task_env(str(repo_a), cfg, override_tmpdir=override_tmp)
+
+            assert probes_in_b == [], f"Unexpected write probe in B for {layout}/{rel_link}: {probes_in_b}"
+            assert sentinel_b.read_text(encoding="utf-8") == "KEEP_B"

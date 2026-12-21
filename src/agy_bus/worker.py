@@ -513,12 +513,19 @@ def build_task_env(
     if config.gopath:
         explicit_gopath = Path(os.path.expanduser(config.gopath))
         final_gopath = _check_managed_path(explicit_gopath, None, "GOPATH", must_exist=False)
+        gopath_allowed_root: Path | None = (
+            cache_root
+            if _is_path_within(explicit_gopath, cache_root)
+            else (project_root if _is_path_within(explicit_gopath, project_root) else None)
+        )
         if not _is_path_within(explicit_gopath, project_root) and not _is_path_within(explicit_gopath, cache_root):
             notices.append("explicit GOPATH is outside project root")
     elif proj_gopath.exists() or proj_gopath.is_symlink():
-        final_gopath = _check_managed_path(proj_gopath, project_root, "GOPATH", must_exist=False)
+        gopath_allowed_root = project_root
+        final_gopath = _check_managed_path(proj_gopath, gopath_allowed_root, "GOPATH", must_exist=False)
     else:
-        final_gopath = _check_managed_path(cache_root / "go" / "path", cache_root, "GOPATH", must_exist=False)
+        gopath_allowed_root = cache_root
+        final_gopath = _check_managed_path(cache_root / "go" / "path", gopath_allowed_root, "GOPATH", must_exist=False)
 
     if config.gomodcache:
         explicit_modcache = Path(os.path.expanduser(config.gomodcache))
@@ -530,10 +537,7 @@ def build_task_env(
         if not first_gopath:
             raise ManagedEnvError("Cannot derive GOMODCACHE from empty GOPATH")
         derived_mod = Path(first_gopath) / "pkg" / "mod"
-        mod_root = project_root if _is_path_within(Path(first_gopath), project_root) else (
-            cache_root if _is_path_within(Path(first_gopath), cache_root) else None
-        )
-        final_gomodcache = _check_managed_path(derived_mod, mod_root, "GOMODCACHE", must_exist=False)
+        final_gomodcache = _check_managed_path(derived_mod, gopath_allowed_root, "GOMODCACHE", must_exist=False)
 
     if config.gocache:
         explicit_gocache = Path(os.path.expanduser(config.gocache))
