@@ -36,7 +36,7 @@ agy-bus bridges this client with the local `agy` CLI through an asynchronous SQL
 Operating rules:
 1. Gemini-first to save agy quota:
    - Handle reading, planning, code review, and normal file edits yourself in this Gemini Task chat (Connected Folders) — 0 agy tokens.
-   - For deterministic host-side commands outside the sandbox (pytest/.venv/uv/Python 3.11+, builds, linters, git commit/push, gh pr, SSH), use `run_host_command` (0 agy tokens, 1-5s, inherits full host PATH/Keychain/gitconfig). Set `read_only=True` for non-mutating inspection/monitoring commands — especially multi-line scripts or loops, since automatic read-only detection only covers single-line safe commands (`git status/log/diff`, `gh pr checks/list/view`, `ls`, `cat`, `grep`, `rg`, `sed -n`, `wait_pr_ci.sh`). For PR CI waits, prefer `~/.agy-bus/scripts/wait_pr_ci.sh <PR>` (with `read_only=True`, `timeout_seconds=600`) over ad-hoc bash polling loops or `--watch`. For multi-line Python/JSON snippets, use single-quoted heredoc (`python3 - <<'PY'`) instead of nested `python3 -c "..."` quotes. For long-running mutating/batch scripts (e.g. audio/build pipelines), pass an explicit `timeout_seconds` (e.g. 600-900) instead of relying on the 120s default.
+   - For deterministic host-side commands outside the sandbox (pytest/.venv/uv/Python 3.11+, builds, linters, git commit/push, gh pr, SSH), use `run_host_command` (0 agy tokens, 1-5s, inherits full host PATH/Keychain/gitconfig). `read_only=True` is a scheduling hint only: only single-line commands verified by the read-only allowlist (`git status/log/diff`, `gh pr checks/list/view`, `ls`, `cat`, `grep`, `rg`, `sed -n`, installed `wait_pr_ci.sh`) bypass the same-repo mutex; unverified commands, tests, builds, or multi-line scripts serialize safely and return a downgrade reason if `read_only=True` was requested. For PR CI waits, prefer `~/.agy-bus/scripts/wait_pr_ci.sh <PR>` (with `timeout_seconds=600`) over ad-hoc bash polling loops or `--watch`. For multi-line Python/JSON snippets, use single-quoted heredoc (`python3 - <<'PY'`) instead of nested `python3 -c "..."` quotes. For long-running mutating/batch scripts (e.g. audio/build pipelines), pass an explicit `timeout_seconds` (e.g. 600-900) instead of relying on the 120s default.
    - Use `enqueue_task` (spawns `agy` AI agent) only when you need autonomous multi-turn coding/debugging, cross-repo parallel refactors, or independent cross-check reviews. Batch commands into a single shell call when possible.
    - Call `get_agy_capabilities` first if you need to check Worker liveness, structured `models`/`agents`, or remaining `usage` quota. If `quota_low` is true or `quota_warnings` is non-empty, delay non-essential agy work or stay on a Gemini model with remaining quota.
 2. Enqueue self-contained prompts (goal, scope, constraints, verification command) via `enqueue_task`.
@@ -44,7 +44,7 @@ Operating rules:
    - When the task needs to run shell commands headlessly (tests, builds, linters), pass `skip_permissions=True` (keeping `use_sandbox=True`, the default): in headless print mode, `mode="accept-edits"` only auto-approves file edits and auto-denies shell commands.
    - Keep targeted compile/unit checks inside `agy` so it can self-fix errors, but offload long full integration suites and CI pipelines to `run_host_command`. If a task adds new network dependencies (e.g. Cargo crates / Python packages), pre-fetch them on the host via `run_host_command` first (`cargo fetch`, `uv sync`) so `--sandbox` does not stall. Instruct `agy` to run verification commands synchronously in the foreground and avoid spawning detached/background commands (the Worker also enforces an automatic root-idle guard if `agy` stalls waiting on background tasks).
    - When `model` is omitted, a Gemini model is selected from the Worker capabilities cache so third-party (Claude/GPT) quota is not used by default.
-   - Tasks in different `cwd`s run in parallel; tasks in the same `cwd` serialize automatically.
+   - Tasks in different projects run in parallel; mutating tasks targeting the same project root (including subdirectories) serialize automatically.
    - Every new agy task pays a ~25k-token fixed cost; resuming a `conversation_id` reuses agy's cache and cuts new input tokens dramatically. Always reuse the latest `conversation_id` for follow-ups in the same repo.
 3. Poll with `get_task_status(task_id, wait_seconds=25)` — waiting is async and non-blocking across parallel calls (capped at 30s).
    - Coding tasks in Git repos automatically include `git_diff_stat` for quick review (including after timeouts or cancellations).
@@ -69,17 +69,16 @@ def _configure_logging(*, attach_file: bool = False) -> None:
     handlers: list[logging.Handler] = [logging.StreamHandler(sys.stderr)]
     if attach_file:
         try:
-            logs_dir = db.get_logs_dir()
-            logs_dir.mkdir(parents=True, exist_ok=True)
+            log_target = db.verify_trusted_service_log_target("mcp_server.log", create_dir=True)
             handlers.append(
                 RotatingFileHandler(
-                    logs_dir / "mcp_server.log",
+                    log_target,
                     maxBytes=MCP_LOG_MAX_BYTES,
                     backupCount=MCP_LOG_BACKUP_COUNT,
                     encoding="utf-8",
                 )
             )
-        except OSError:
+        except (OSError, PermissionError):
             pass
     logging.basicConfig(
         level=logging.INFO,
@@ -173,31 +172,57 @@ def _select_default_gemini_model(caps: dict[str, Any] | None = None) -> str | No
     return gemini_ids[0]
 
 
-def _read_log_tail(log_path: str, tail_lines: int) -> str:
-    """Read the last N lines of a task log file safely."""
+def _trusted_log_path_for_client(task_id: str, stored_log_path: str | None) -> tuple[str, str | None]:
+    """Return a trusted log_path string for client responses and any mismatch warning."""
+    trusted, mismatch_warn = db.check_trusted_task_log_path(task_id, stored_log_path)
+    if trusted is None:
+        return "(untrusted)", mismatch_warn
+    return str(trusted), mismatch_warn
+
+
+def _read_log_tail(task_id: str, stored_log_path: str | None, tail_lines: int) -> str:
+    """Read the last N lines of a trusted task log file safely without following symlinks."""
     safe_lines = max(1, min(int(tail_lines), 500))
-    path = Path(log_path)
-    if not path.exists():
-        return "(log file not created yet)"
+    trusted, mismatch_warn = db.check_trusted_task_log_path(task_id, stored_log_path)
+    if trusted is None:
+        logger.warning("Refused log tail read for invalid task_id=%r: %s", task_id, mismatch_warn)
+        return "(refused untrusted task_id for log read)"
+    if mismatch_warn:
+        logger.warning("Task %s log_path mismatch (%s); ignoring stored log_path", task_id, mismatch_warn)
     try:
-        with path.open("r", encoding="utf-8", errors="replace") as fh:
+        fh, _actual = db.open_trusted_log_for_read(task_id)
+    except FileNotFoundError:
+        if mismatch_warn:
+            return "(log file not created yet; stored log_path mismatch ignored)"
+        return "(log file not created yet)"
+    except (PermissionError, OSError) as exc:
+        return f"(refused untrusted log file: {exc})"
+    try:
+        with fh:
             tail = deque(fh, maxlen=safe_lines)
         return "".join(tail)
     except OSError as exc:
         return f"(failed to read log file: {exc})"
 
 
-def _read_log_activity(log_path: str | None) -> tuple[float | None, str | None]:
-    """Return (seconds_since_last_log_write, last_non_empty_line_preview) for a running task."""
-    if not log_path:
+def _read_log_activity(task_id: str, stored_log_path: str | None) -> tuple[float | None, str | None]:
+    """Return (seconds_since_last_log_write, last_non_empty_line_preview) from a trusted task log."""
+    import os
+
+    trusted, mismatch_warn = db.check_trusted_task_log_path(task_id, stored_log_path)
+    if trusted is None:
         return None, None
-    path = Path(log_path)
+    if mismatch_warn:
+        logger.warning("Task %s log_path mismatch (%s); ignoring stored log_path for activity", task_id, mismatch_warn)
     try:
-        st = path.stat()
-        age_s = round(max(0.0, time.time() - st.st_mtime), 1)
-        with path.open("rb") as fh:
-            size = st.st_size
-            fh.seek(max(0, size - 4096))
+        fh, _actual = db.open_trusted_log_for_read(task_id, binary=True)
+    except (FileNotFoundError, PermissionError, OSError):
+        return None, None
+    try:
+        with fh:
+            st = os.fstat(fh.fileno())
+            age_s = round(max(0.0, time.time() - st.st_mtime), 1)
+            fh.seek(max(0, st.st_size - 4096))
             chunk = fh.read().decode("utf-8", errors="replace")
         last_line: str | None = None
         for raw_line in reversed(chunk.splitlines()):
@@ -262,220 +287,17 @@ def _compute_elapsed_seconds(task: dict[str, Any]) -> float | None:
     return round(max(0.0, (end_dt - start_dt).total_seconds()), 1)
 
 
-_SAFE_READONLY_BINS = frozenset(
-    {
-        "ls", "ll", "pwd", "cat", "head", "tail", "wc",
-        "grep", "egrep", "fgrep", "rg", "fd", "ps", "which", "type",
-        "stat", "file", "du", "df", "uname", "date", "env", "printenv",
-        "echo", "printf", "true", "false", "sort", "uniq", "cut", "tr",
-        "basename", "dirname", "realpath", "readlink", "id", "whoami", "hostname",
-        "wait_pr_ci.sh",
-    }
-)
-_READONLY_GIT_SUBCOMMANDS = frozenset(
-    {
-        "status", "log", "diff", "show", "rev-parse", "describe",
-        "ls-files", "ls-tree", "blame", "shortlog", "cat-file",
-        "merge-base", "name-rev", "for-each-ref", "show-ref", "rev-list",
-    }
-)
-_READONLY_GIT_BRANCH_FLAGS = frozenset(
-    {"-a", "--all", "-r", "--remotes", "-v", "-vv", "--verbose", "--show-current", "-l", "--list"}
-)
-_READONLY_GH_PAIRS = frozenset(
-    {
-        ("pr", "view"), ("pr", "list"), ("pr", "checks"), ("pr", "diff"), ("pr", "status"),
-        ("issue", "list"), ("issue", "view"), ("issue", "status"),
-        ("run", "list"), ("run", "view"),
-        ("release", "list"), ("release", "view"),
-        ("repo", "view"), ("repo", "list"),
-    }
-)
-_UNSAFE_FIND_FLAGS = frozenset(
-    {"-delete", "-exec", "-execdir", "-ok", "-okdir", "-fprint", "-fprintf", "-fls"}
-)
-_SAFE_STDERR_REDIR_RE = re.compile(r"(?:^|\s)2>(?:&1|/dev/null)(?=\s|$|&&|\|\||;|\|)")
-
-
-def _split_shell_segments(command: str) -> list[str] | None:
-    """Split a single-line shell command on &&, ||, ;, | outside quotes; return None on unsafe syntax."""
-    if "\n" in command or "\r" in command:
-        return None
-    cleaned = _SAFE_STDERR_REDIR_RE.sub(" ", command.strip())
-    if not cleaned:
-        return None
-
-    segments: list[str] = []
-    buf: list[str] = []
-    quote: str | None = None
-    i = 0
-    n = len(cleaned)
-    while i < n:
-        ch = cleaned[i]
-        if quote == "'":
-            if ch == "'":
-                quote = None
-            buf.append(ch)
-            i += 1
-            continue
-        if quote == '"':
-            if ch == "\\" and i + 1 < n:
-                buf.append(ch)
-                buf.append(cleaned[i + 1])
-                i += 2
-                continue
-            if ch == "`" or (ch == "$" and i + 1 < n and cleaned[i + 1] == "("):
-                return None
-            if ch == '"':
-                quote = None
-            buf.append(ch)
-            i += 1
-            continue
-        if ch in ("'", '"'):
-            quote = ch
-            buf.append(ch)
-            i += 1
-            continue
-        if ch == "\\" and i + 1 < n:
-            buf.append(ch)
-            buf.append(cleaned[i + 1])
-            i += 2
-            continue
-        if ch in (">", "<", "`", "(", ")", "{", "}"):
-            return None
-        if ch == "$" and i + 1 < n and cleaned[i + 1] == "(":
-            return None
-        if ch == ";":
-            seg = "".join(buf).strip()
-            if not seg:
-                return None
-            segments.append(seg)
-            buf = []
-            i += 1
-            continue
-        if ch == "&":
-            if i + 1 < n and cleaned[i + 1] == "&":
-                seg = "".join(buf).strip()
-                if not seg:
-                    return None
-                segments.append(seg)
-                buf = []
-                i += 2
-                continue
-            return None
-        if ch == "|":
-            seg = "".join(buf).strip()
-            if not seg:
-                return None
-            segments.append(seg)
-            buf = []
-            i += 2 if (i + 1 < n and cleaned[i + 1] == "|") else 1
-            continue
-        buf.append(ch)
-        i += 1
-
-    if quote is not None:
-        return None
-    tail = "".join(buf).strip()
-    if not tail:
-        return None
-    segments.append(tail)
-    return segments
-
-
-def _is_readonly_segment(segment: str) -> bool:
-    try:
-        tokens = shlex.split(segment)
-    except ValueError:
-        return False
-    if not tokens or "=" in tokens[0]:
-        return False
-    cmd = Path(tokens[0]).name
-    args = tokens[1:]
-
-    if cmd in _SAFE_READONLY_BINS:
-        return True
-    if cmd in ("bash", "sh") and args and Path(args[0]).name == "wait_pr_ci.sh":
-        return True
-    if cmd == "sed":
-        has_quiet = False
-        for tok in args:
-            if tok == "--":
-                break
-            if tok in ("-n", "--quiet", "--silent"):
-                has_quiet = True
-            elif tok == "--in-place" or tok.startswith("--in-place="):
-                return False
-            elif tok.startswith("-") and not tok.startswith("--") and "i" in tok[1:]:
-                return False
-        return has_quiet
-    if cmd == "find":
-        return not any(tok in _UNSAFE_FIND_FLAGS for tok in args)
-    if cmd == "git":
-        idx = 0
-        while idx < len(args):
-            tok = args[idx]
-            if tok in ("-C", "--git-dir", "--work-tree"):
-                idx += 2
-                continue
-            if tok in ("--no-pager", "-P") or tok.startswith(("--git-dir=", "--work-tree=")):
-                idx += 1
-                continue
-            break
-        if idx >= len(args):
-            return False
-        sub = args[idx]
-        rest = args[idx + 1 :]
-        if sub in _READONLY_GIT_SUBCOMMANDS:
-            return True
-        if sub == "branch":
-            if not rest:
-                return True
-            i = 0
-            while i < len(rest):
-                tok = rest[i]
-                if tok in _READONLY_GIT_BRANCH_FLAGS:
-                    i += 1
-                elif tok in ("--merged", "--no-merged", "--contains"):
-                    i += 2 if (i + 1 < len(rest) and not rest[i + 1].startswith("-")) else 1
-                else:
-                    return False
-            return True
-        if sub == "worktree":
-            return bool(rest) and rest[0] == "list"
-        if sub == "remote":
-            return (not rest) or rest in (["-v"], ["--verbose"]) or rest[0] in ("show", "get-url")
-        if sub == "tag":
-            if not rest:
-                return True
-            return any(t in ("-l", "--list") for t in rest) and not any(
-                t in ("-d", "--delete", "-a", "-s", "-f", "--force") for t in rest
-            )
-        return False
-    if cmd == "gh":
-        if len(args) >= 1 and args[0] == "status":
-            return True
-        if len(args) >= 2 and (args[0], args[1]) in _READONLY_GH_PAIRS:
-            return True
-        return False
-    return False
-
-
-def is_readonly_shell_command(command: str) -> bool:
-    """Conservatively return True only when every segment of `command` is strictly read-only."""
-    segments = _split_shell_segments(command)
-    if not segments:
-        return False
-    return all(_is_readonly_segment(seg) for seg in segments)
+# Re-export shared read-only shell classifier from db so enqueue and claim stay identical.
+is_readonly_shell_command = db.is_readonly_shell_command
 
 
 @mcp.tool(
     structured_output=False,
-    annotations=ToolAnnotations(readOnlyHint=False, destructiveHint=False, idempotentHint=False, openWorldHint=False),
+    annotations=ToolAnnotations(readOnlyHint=False, destructiveHint=True, idempotentHint=False, openWorldHint=True),
 )
 def enqueue_task(
     prompt: Annotated[str, Field(description="Complete task instruction for agy (include goal, scope, constraints, and verification command).")],
-    cwd: Annotated[str, Field(description="Absolute path to the target working directory (same cwd serializes, different cwds run concurrently).")],
+    cwd: Annotated[str, Field(description="Absolute path to the target working directory (same project serializes, different projects run concurrently).")],
     mode: Annotated[
         Literal["accept-edits", "auto", "plan"],
         Field(description="agy execution mode: 'accept-edits' (default), 'auto' (not available on all accounts), or 'plan' (read-only planning)."),
@@ -487,7 +309,7 @@ def enqueue_task(
     use_sandbox: Annotated[bool, Field(description="Enable agy --sandbox terminal isolation (default True).")] = True,
     extra_args: Annotated[list[str], Field(description="Optional extra CLI flags forwarded to agy (e.g. ['--add-dir', '/path'] or ['--json-schema', '...']).")] = [],
 ) -> dict[str, Any]:
-    """Enqueue an AI coding task for the host-side `agy` CLI Worker (async SQLite queue; same cwd serializes, different cwds run in parallel).
+    """Enqueue an AI coding task for the host-side `agy` CLI Worker (async SQLite queue; same project serializes, different projects run in parallel).
     Rules (Gemini-first): handle reading, planning, and normal local file edits yourself first (0 agy tokens). For deterministic host commands (pytest/.venv/Python/builds/git commit/push/gh), call `run_host_command` instead (0 agy tokens, 1-5s). Call `enqueue_task` only for autonomous multi-turn refactors, cross-repo parallel coding, or independent cross-checking.
     Pass skip_permissions=True (keep use_sandbox=True) whenever agy must run shell/test commands, and batch verification into a single foreground command (keep targeted compile/unit checks inside agy for self-fixing; offload long full integration suites and CI to `run_host_command`). Pre-fetch new network dependencies on the host via `run_host_command` before enqueueing so `--sandbox` does not stall, and instruct agy not to leave background commands running. Always reuse the previous conversation_id for follow-ups in the same repo to avoid the ~25k-token cold-start cost.
     """
@@ -533,46 +355,66 @@ def enqueue_task(
 
 @mcp.tool(
     structured_output=False,
-    annotations=ToolAnnotations(readOnlyHint=False, destructiveHint=False, idempotentHint=False, openWorldHint=False),
+    annotations=ToolAnnotations(readOnlyHint=False, destructiveHint=True, idempotentHint=False, openWorldHint=True),
 )
 async def run_host_command(
     command: Annotated[str, Field(description="Single shell command line to execute directly on the host via /bin/bash -lc (e.g. '.venv/bin/pytest -q' or 'git push').")],
-    cwd: Annotated[str, Field(description="Absolute path to the target working directory (shares same-cwd mutex with agy tasks unless read_only=True or auto-detected as read-only).")],
+    cwd: Annotated[str, Field(description="Absolute path to the target working directory (shares same-project mutex with agy tasks unless verified as read-only).")],
     timeout_seconds: Annotated[int, Field(description="Per-command timeout in seconds (default 120; set explicitly e.g. 600-900 for long batch scripts).")] = 120,
     wait_seconds: Annotated[int, Field(description="Async wait up to N seconds (0..30, default 12) to return finished output in one call.")] = 12,
-    read_only: Annotated[bool, Field(description="Set True for read-only inspection/diagnostic commands (e.g. git status, ps, ls, cat) to bypass same-cwd serialization. Common safe read-only commands are also auto-detected.")] = False,
+    read_only: Annotated[bool, Field(description="Scheduling hint for read-only inspection commands. Only commands verified by the read-only allowlist bypass same-project serialization; unverified commands serialize safely and report read_only_downgraded=True.")] = False,
+    write_policy: Annotated[
+        Literal["", "readonly", "workspace", "host"],
+        Field(description="Optional OS-level write policy request ('readonly', 'workspace', 'host', or '' to use Worker default). Worker enforces authorization and fails closed if unauthorized."),
+    ] = "",
 ) -> dict[str, Any]:
     """Run a deterministic shell command directly on the host Worker WITHOUT invoking the agy LLM (0 agy tokens, 1-5s).
     Prefer this over `enqueue_task` for running tests (.venv/pytest/unittest), builds, linters, git commit/push, or gh CLI.
-    Inherits host PATH, ~/.gitconfig, SSH/Keychain, and shares per-cwd serialization and live logs with agy tasks (set `read_only=True` for multi-line/loop read-only diagnostics; single-line safe commands and `wait_pr_ci.sh` are auto-detected). For PR CI waits, prefer `~/.agy-bus/scripts/wait_pr_ci.sh <PR>` with `read_only=True` and `timeout_seconds=600`. For multi-line Python/JSON snippets, prefer `python3 - <<'PY'` over nested `python3 -c "..."`. For long mutating/batch scripts, pass an explicit `timeout_seconds` (e.g. 600-900).
+    Inherits host PATH, ~/.gitconfig, SSH/Keychain, and shares per-project serialization and live logs with agy tasks. Only single-line commands verified by the read-only allowlist (including installed `wait_pr_ci.sh`) bypass the mutex; unverified commands or multi-line scripts serialize safely even if `read_only=True`. For PR CI waits, prefer `~/.agy-bus/scripts/wait_pr_ci.sh <PR>` with `timeout_seconds=600`. For multi-line Python/JSON snippets, prefer `python3 - <<'PY'` over nested `python3 -c "..."`. For long mutating/batch scripts, pass an explicit `timeout_seconds` (e.g. 600-900).
     """
-    auto_read_only = (not read_only) and is_readonly_shell_command(command)
-    effective_read_only = bool(read_only or auto_read_only)
+    verified_read_only, readonly_reason = db.classify_readonly_shell_command(command)
+    read_only_downgraded = bool(read_only and not verified_read_only)
     result = db.enqueue_task(
         prompt=command,
         cwd=cwd,
-        mode="plan" if effective_read_only else "accept-edits",
+        mode="plan" if verified_read_only else "accept-edits",
         use_sandbox=False,
         timeout_seconds=timeout_seconds if timeout_seconds > 0 else 120,
         kind="shell",
+        write_policy=write_policy or None,
     )
     logger.info(
-        "Enqueued host command %s (cwd=%s read_only=%s auto_read_only=%s)",
+        "Enqueued host command %s (cwd=%s requested_ro=%s verified_ro=%s downgraded=%s)",
         result["task_id"],
         result["cwd"],
-        effective_read_only,
-        auto_read_only,
+        bool(read_only),
+        verified_read_only,
+        read_only_downgraded,
     )
     safe_wait = max(0, min(int(wait_seconds), 30))
     if safe_wait > 0:
-        return await get_task_status(result["task_id"], wait_seconds=safe_wait)
-    return {
+        effective_wait = safe_wait
+        if result["status"] == "pending_isolated":
+            caps = db.read_capabilities()
+            worker_alive, _ = _compute_worker_liveness(caps)
+            if worker_alive and not (caps and isinstance(caps.get("isolation"), dict)):
+                effective_wait = 0
+        resp = await get_task_status(result["task_id"], wait_seconds=effective_wait)
+        if read_only_downgraded:
+            resp["read_only_downgraded"] = True
+            resp["read_only_reason"] = readonly_reason or "command not in verified read-only allowlist"
+        return resp
+    resp_immediate: dict[str, Any] = {
         "task_id": result["task_id"],
         "kind": "shell",
         "status": result["status"],
         "log_path": result["log_path"],
         "cwd": result["cwd"],
     }
+    if read_only_downgraded:
+        resp_immediate["read_only_downgraded"] = True
+        resp_immediate["read_only_reason"] = readonly_reason or "command not in verified read-only allowlist"
+    return resp_immediate
 
 
 @mcp.tool(
@@ -592,7 +434,7 @@ async def get_task_status(
     safe_wait = max(0, min(int(wait_seconds), 30))
     deadline = call_start + safe_wait
     task = db.get_task(task_id)
-    while task is not None and task["status"] in ("pending", "running") and time.monotonic() < deadline:
+    while task is not None and task["status"] in ("pending", "pending_isolated", "running") and time.monotonic() < deadline:
         await asyncio.sleep(0.15)
         task = db.get_task(task_id)
 
@@ -603,11 +445,12 @@ async def get_task_status(
             "error": f"Task not found: {task_id}",
         }
 
+    trusted_log_path, _mismatch = _trusted_log_path_for_client(task["id"], task.get("log_path"))
     response: dict[str, Any] = {
         "found": True,
         "task_id": task["id"],
         "status": task["status"],
-        "log_path": task["log_path"],
+        "log_path": trusted_log_path,
         "cwd": task["cwd"],
         "mode": task["mode"],
         "use_sandbox": task["use_sandbox"],
@@ -636,18 +479,26 @@ async def get_task_status(
             "project": task.get("project"),
             "remote_agent": task.get("remote_agent", False),
             "extra_args": task.get("extra_args"),
+            "write_policy": task.get("write_policy"),
+            "effective_write_policy": task.get("effective_write_policy"),
             "started_at": task.get("started_at"),
         }
     )
 
-    if task["status"] == "pending":
-        worker_alive, _ = _compute_worker_liveness(db.read_capabilities())
+    if task["status"] in ("pending", "pending_isolated"):
+        caps = db.read_capabilities()
+        worker_alive, _ = _compute_worker_liveness(caps)
         if not worker_alive:
             response["hint"] = "Task is pending and background Worker heartbeat appears stale/offline. Run `agy-bus doctor` or `agy-bus restart`."
+        elif task["status"] == "pending_isolated" and not (caps and isinstance(caps.get("isolation"), dict)):
+            response["hint"] = (
+                f"Task requires write_policy={task.get('write_policy')!r} and is waiting in 'pending_isolated' "
+                "because the running Worker does not support write isolation. Upgrade/restart the Worker."
+            )
         else:
             response["hint"] = "Task is queued (waiting for worker slot or same-cwd mutex). Call get_task_status with wait_seconds=12."
     elif task["status"] == "running":
-        last_log_age_s, last_activity = _read_log_activity(task.get("log_path"))
+        last_log_age_s, last_activity = _read_log_activity(task["id"], task.get("log_path"))
         _add_optional_fields(
             response,
             {
@@ -674,7 +525,7 @@ async def get_task_status(
             response["hint"] = "Inspect failure with include_log_tail=True."
 
     if include_log_tail:
-        response["log_tail"] = _read_log_tail(task["log_path"], tail_lines)
+        response["log_tail"] = _read_log_tail(task["id"], task.get("log_path"), tail_lines)
     wait_ms = int((time.monotonic() - call_start) * 1000)
     truncated_flag = 1 if "...[truncated;" in (task.get("summary") or "") else 0
     logger.info(
@@ -696,7 +547,7 @@ async def get_task_status(
 def list_tasks(
     limit: Annotated[int, Field(description="Maximum number of tasks to return (1..200).")] = 10,
     status: Annotated[
-        Literal["", "pending", "running", "done", "failed", "cancelled"],
+        Literal["", "pending", "pending_isolated", "running", "done", "failed", "cancelled"],
         Field(description="Optional status filter; leave empty to list all statuses."),
     ] = "",
 ) -> list[dict[str, Any]]:
@@ -712,13 +563,14 @@ def list_tasks(
             if len(raw_prompt) <= PROMPT_PREVIEW_CHARS
             else raw_prompt[: PROMPT_PREVIEW_CHARS - 1] + "…"
         )
+        trusted_log_path, _mismatch = _trusted_log_path_for_client(t["id"], t.get("log_path"))
         item: dict[str, Any] = {
             "task_id": t["id"],
             "status": t["status"],
             "cwd": t["cwd"],
             "mode": t["mode"],
             "prompt_preview": preview,
-            "log_path": t["log_path"],
+            "log_path": trusted_log_path,
             "created_at": t["created_at"],
             "updated_at": t["updated_at"],
         }

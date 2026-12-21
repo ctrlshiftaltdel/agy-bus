@@ -350,7 +350,8 @@ Step 2 — Add Local MCP in Gemini Desktop App (Task Mode → Connected Apps →
   - Name:                   agy-bus
   - Description:            Local async task bus for agy CLI
   - Command:                ${MCP_CMD} ${COPIED_NOTE}
-  - Allow full file access: Checked (or add ${PROJECT_DIR} to Connected Folders)
+  - File access (recommended): Add ${PROJECT_DIR} to Connected Folders (no need for "Allow full file access")
+  - Permission note:        Connected Folders only limits agy-bus-mcp; the background Worker runs on the host under your user account (opt-in write isolation is configured on the Worker).
 
 Note: No separate Skill import is required — core orchestration rules are embedded in the MCP tool descriptions (and SERVER_INSTRUCTIONS).
       (Optional playbook: ${PROJECT_DIR}/skills/agy-bus-orchestrator/SKILL.md)

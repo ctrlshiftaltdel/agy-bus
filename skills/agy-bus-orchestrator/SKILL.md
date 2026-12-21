@@ -50,7 +50,7 @@ Never send vague 1-line prompts like `"fix the bug"`. Every `enqueue_task(prompt
 
 ### L2 `run_host_command` Guardrails
 - **Standard PR CI waiter**: Prefer `~/.agy-bus/scripts/wait_pr_ci.sh <PR>` (with `read_only=True`, `timeout_seconds=600`) over ad-hoc bash `for` loops or unbounded `gh pr checks --watch`. It parses `gh pr checks --json`, handles exit code `8` cleanly, fails fast on the first failed/cancelled check, and is auto-detected as read-only.
-- **Explicit `read_only=True` for multi-line diagnostics**: Single-line safe commands (`git status/log/diff`, `gh pr checks/list/view`, `ls`, `cat`, `rg`, `grep`, `wait_pr_ci.sh`, etc.) are automatically detected as read-only and bypass same-`cwd` serialization. For multi-line or loop-based read-only inspection commands, **always pass `read_only=True` explicitly** so they do not lock out writes in the same repo.
+- **Read-only concurrency & downgrade**: Single-line commands verified by the conservative allowlist (`git status/log/diff`, `gh pr checks/list/view`, `ls`, `cat`, `rg`, `grep`, installed `scripts/wait_pr_ci.sh`, etc.) automatically bypass project-level serialization. Multi-line scripts and unverified commands (even with `read_only=True`) are conservatively downgraded to serialized execution (`read_only_downgraded=True`) so they cannot race with writes in the same repository.
 - **Single-quoted heredoc for inline scripts**: For any multi-line Python/JSON processing via `run_host_command`, use `python3 - <<'PY' ... PY` instead of `python3 -c "..."` to eliminate shell quote-escaping and f-string `SyntaxError` retries.
 - **Long mutating/batch scripts**: Pass an explicit `timeout_seconds` (e.g., `600–900`) and ensure resumability rather than relying on the 120s default.
 

@@ -6,7 +6,7 @@
 #   wait_pr_ci.sh [PR_NUMBER ...] [--pr N ...] [--interval SEC] [--max-polls N] [--required-only]
 #
 # Defaults:
-#   --interval 15 --max-polls 36 (~540s, leaving ~60s headroom under a 600s host timeout)
+#   --interval 15 --max-polls 36 (~540s of sleep alone; total wall time also includes gh request latency)
 #
 # Exit codes:
 #   0   All checks passed for all specified PR(s)
@@ -22,34 +22,56 @@ MAX_POLLS=36
 REQUIRED_ONLY=0
 GRACE_EMPTY_POLLS=3
 
+is_non_negative_int() {
+  [[ "$1" =~ ^[0-9]+$ ]]
+}
+
 add_pr_arg() {
   local raw="$1"
+  local added=0
   local IFS=','
   local part
   for part in $raw; do
     part="${part#\#}"
     if [[ -n "$part" ]]; then
-      PR_NUMS+=("$part")
+      if [[ "$part" == -* ]] || ! is_non_negative_int "$part" || (( 10#$part <= 0 )); then
+        echo "Invalid PR number: $part" >&2
+        exit 2
+      fi
+      PR_NUMS+=("$((10#$part))")
+      added=1
     fi
   done
+  if [[ "$added" -eq 0 ]]; then
+    echo "Invalid PR argument: $raw" >&2
+    exit 2
+  fi
 }
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
     --pr)
-      if [[ $# -lt 2 || -z "${2:-}" ]]; then
-        echo "Missing value for --pr" >&2
+      if [[ $# -lt 2 || -z "${2:-}" || "${2:-}" == -* ]]; then
+        echo "Missing or invalid value for --pr" >&2
         exit 2
       fi
       add_pr_arg "$2"
       shift 2
       ;;
     --interval)
-      INTERVAL="${2:-15}"
+      if [[ $# -lt 2 || -z "${2:-}" ]] || ! is_non_negative_int "${2:-}"; then
+        echo "Invalid value for --interval: '${2:-}' (expected non-negative integer)" >&2
+        exit 2
+      fi
+      INTERVAL="$((10#$2))"
       shift 2
       ;;
     --max-polls)
-      MAX_POLLS="${2:-36}"
+      if [[ $# -lt 2 || -z "${2:-}" ]] || ! is_non_negative_int "${2:-}" || (( 10#$2 <= 0 )); then
+        echo "Invalid value for --max-polls: '${2:-}' (expected positive integer)" >&2
+        exit 2
+      fi
+      MAX_POLLS="$((10#$2))"
       shift 2
       ;;
     --required-only)

@@ -11,24 +11,29 @@ Designed for macOS (compatible with POSIX environments).
 
 from __future__ import annotations
 
+import codecs
+import fcntl
+import hashlib
 import json
 import logging
 from logging.handlers import RotatingFileHandler
 import os
 import platform
+import re
 import shutil
 import signal
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 from concurrent.futures import Future, ThreadPoolExecutor
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import IO, Any
 
-from agy_bus import db
+from agy_bus import db, isolation
 
 WORKER_LOG_MAX_BYTES = 5 * 1024 * 1024
 WORKER_LOG_BACKUP_COUNT = 3
@@ -59,10 +64,13 @@ def _configure_worker_logging(bus_dir: Path | None = None, *, attach_file: bool 
         return
 
     try:
-        logs_dir = db.get_logs_dir(bus_dir)
-        logs_dir.mkdir(parents=True, exist_ok=True)
+        log_target = db.verify_trusted_service_log_target(
+            "worker.log",
+            bus_dir=bus_dir,
+            create_dir=True,
+        )
         fh = RotatingFileHandler(
-            logs_dir / "worker.log",
+            log_target,
             maxBytes=WORKER_LOG_MAX_BYTES,
             backupCount=WORKER_LOG_BACKUP_COUNT,
             encoding="utf-8",
@@ -76,8 +84,8 @@ def _configure_worker_logging(bus_dir: Path | None = None, *, attach_file: bool 
             for h in root.handlers:
                 if isinstance(h, logging.StreamHandler) and not isinstance(h, logging.FileHandler):
                     h.setLevel(logging.ERROR)
-    except OSError:
-        pass
+    except (OSError, PermissionError) as exc:
+        logger.warning("Refusing untrusted worker.log target: %s", exc)
 
 
 def _default_agy_bin() -> str:
@@ -116,6 +124,133 @@ DEFAULT_TASK_LOG_MAX_BYTES = 2 * 1024 * 1024
 DEFAULT_SHELL_NOTIFY_THRESHOLD_SECONDS = 60.0
 MAX_SUMMARY_CHARS = 4000
 MAX_GIT_DIFF_CHARS = 600
+SHELL_STREAM_READ_CHUNK_BYTES = 16 * 1024
+SHELL_STREAM_HEAD_BYTES = 8 * 1024
+SHELL_STREAM_TAIL_BYTES = 56 * 1024
+SHELL_STREAM_BUDGET_BYTES = SHELL_STREAM_HEAD_BYTES + SHELL_STREAM_TAIL_BYTES
+
+
+class ManagedEnvError(RuntimeError):
+    """Raised when managed Go cache or TMPDIR paths cannot be safely prepared."""
+
+
+class WorkerLockError(RuntimeError):
+    """Raised when another Worker instance already holds the exclusive bus lock."""
+
+
+class WorkerInstanceLock:
+    """Process-level non-blocking exclusive lock (`flock`) on `<bus_dir>/worker.lock`."""
+
+    def __init__(self, bus_dir: Path) -> None:
+        self.bus_dir = Path(bus_dir).resolve()
+        self.lock_path = self.bus_dir / "worker.lock"
+        self._fd: int | None = None
+
+    def acquire(self) -> None:
+        self.bus_dir.mkdir(parents=True, exist_ok=True)
+        flags = os.O_RDWR | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0)
+        fd = os.open(str(self.lock_path), flags, 0o600)
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError as exc:
+            os.close(fd)
+            raise WorkerLockError(
+                f"Another agy-bus worker already holds lock {self.lock_path}"
+            ) from exc
+        try:
+            os.ftruncate(fd, 0)
+            os.lseek(fd, 0, os.SEEK_SET)
+            os.write(fd, f"{os.getpid()}\n".encode("ascii"))
+        except OSError:
+            pass
+        self._fd = fd
+
+    def release(self) -> None:
+        if self._fd is None:
+            return
+        fd = self._fd
+        self._fd = None
+        try:
+            fcntl.flock(fd, fcntl.LOCK_UN)
+        except OSError:
+            pass
+        try:
+            os.close(fd)
+        except OSError:
+            pass
+
+
+class BoundedStreamBuffer:
+    """Memory-bounded binary stream buffer keeping at most `head_bytes + tail_bytes`."""
+
+    def __init__(
+        self,
+        head_bytes: int = SHELL_STREAM_HEAD_BYTES,
+        tail_bytes: int = SHELL_STREAM_TAIL_BYTES,
+    ) -> None:
+        self.head_bytes = max(0, int(head_bytes))
+        self.tail_bytes = max(0, int(tail_bytes))
+        self.budget_bytes = self.head_bytes + self.tail_bytes
+        self._head = bytearray()
+        self._tail = bytearray()
+        self.total_bytes = 0
+        self.truncated = False
+        self.peak_retained_bytes = 0
+
+    def append(self, chunk: bytes) -> None:
+        if not chunk:
+            return
+        self.total_bytes += len(chunk)
+        rem = chunk
+        if not self.truncated and len(self._head) < self.head_bytes:
+            need = self.head_bytes - len(self._head)
+            self._head.extend(rem[:need])
+            rem = rem[need:]
+        if rem:
+            if self.tail_bytes <= 0:
+                self.truncated = True
+            else:
+                if len(rem) >= self.tail_bytes:
+                    if len(self._tail) > 0 or len(rem) > self.tail_bytes:
+                        self.truncated = True
+                    self._tail = bytearray(rem[-self.tail_bytes :])
+                else:
+                    self._tail.extend(rem)
+                    overflow = len(self._tail) - self.tail_bytes
+                    if overflow > 0:
+                        del self._tail[:overflow]
+                        self.truncated = True
+        retained = len(self._head) + len(self._tail)
+        if retained > self.peak_retained_bytes:
+            self.peak_retained_bytes = retained
+
+    def render_text(self) -> str:
+        if not self.truncated:
+            return (bytes(self._head) + bytes(self._tail)).decode("utf-8", errors="replace")
+        head_raw = bytes(self._head)
+        end = len(head_raw)
+        pos = end
+        while pos > 0 and (head_raw[pos - 1] & 0xC0) == 0x80:
+            pos -= 1
+        if pos > 0 and (head_raw[pos - 1] & 0x80) != 0:
+            lead = head_raw[pos - 1]
+            expected = (
+                4
+                if (lead & 0xF8) == 0xF0
+                else (3 if (lead & 0xF0) == 0xE0 else (2 if (lead & 0xE0) == 0xC0 else 1))
+            )
+            if len(head_raw) - (pos - 1) < expected:
+                end = pos - 1
+        elif pos < end:
+            end = pos
+        head_text = head_raw[:end].decode("utf-8", errors="replace")
+        tail_raw = bytes(self._tail)
+        idx = 0
+        while idx < len(tail_raw) and (tail_raw[idx] & 0xC0) == 0x80:
+            idx += 1
+        tail_text = tail_raw[idx:].decode("utf-8", errors="replace")
+        omitted = max(0, self.total_bytes - len(self._head) - len(self._tail))
+        return f"{head_text}\n...[stream buffer omitted {omitted} bytes]...\n{tail_text}"
 
 
 def _env_bool(name: str, default: bool = True) -> bool:
@@ -123,6 +258,13 @@ def _env_bool(name: str, default: bool = True) -> bool:
     if raw is None:
         return default
     return raw.strip().lower() not in ("0", "false", "no", "off", "")
+
+
+def _env_opt_str(name: str) -> str | None:
+    raw = os.environ.get(name)
+    if raw is None or not raw.strip():
+        return None
+    return raw.strip()
 
 
 @dataclass
@@ -148,6 +290,11 @@ class WorkerConfig:
     retention_min: int = DEFAULT_RETENTION_MIN
     retention_max: int = DEFAULT_RETENTION_MAX
     task_log_max_bytes: int = DEFAULT_TASK_LOG_MAX_BYTES
+    gopath: str | None = None
+    gomodcache: str | None = None
+    gocache: str | None = None
+    tmpdir: str | None = None
+    isolation: isolation.IsolationConfig = field(default_factory=isolation.IsolationConfig)
 
     @classmethod
     def from_env(cls) -> "WorkerConfig":
@@ -193,15 +340,250 @@ class WorkerConfig:
                 0,
                 int(os.environ.get("AGY_TASK_LOG_MAX_BYTES", str(DEFAULT_TASK_LOG_MAX_BYTES))),
             ),
+            gopath=_env_opt_str("AGY_GOPATH"),
+            gomodcache=_env_opt_str("AGY_GOMODCACHE"),
+            gocache=_env_opt_str("AGY_GOCACHE"),
+            tmpdir=_env_opt_str("AGY_TMPDIR"),
+            isolation=isolation.IsolationConfig.from_env(),
         )
 
 
-def truncate_summary(text: str, max_chars: int = MAX_SUMMARY_CHARS) -> str:
+def project_cache_id(project_root: str | Path) -> str:
+    """Generate a stable, collision-resistant cache identifier for a canonical project root."""
+    canonical = os.path.realpath(str(project_root))
+    digest = hashlib.sha256(canonical.encode("utf-8")).hexdigest()[:16]
+    raw_name = Path(canonical).name
+    slug = re.sub(r"[^A-Za-z0-9._-]+", "-", raw_name).strip("-.")[:32] or "project"
+    return f"{slug}-{digest}"
+
+
+def _is_path_within(path: Path, root: Path) -> bool:
+    try:
+        resolved_path = path.resolve()
+        resolved_root = root.resolve()
+    except OSError:
+        return False
+    return resolved_path == resolved_root or resolved_root in resolved_path.parents
+
+
+def _check_managed_path(
+    target: Path,
+    allowed_root: Path | None,
+    label: str,
+    *,
+    must_exist: bool,
+) -> str:
+    """Validate symlink safety, type, and writability for a managed cache/tmp path."""
+    if allowed_root is not None:
+        root_resolved = allowed_root.resolve()
+        try:
+            rel_parts = target.relative_to(allowed_root).parts
+        except ValueError as exc:
+            raise ManagedEnvError(f"{label} path escapes managed root: {target}") from exc
+        cur = allowed_root
+        for part in rel_parts:
+            cur = cur / part
+            if cur.is_symlink() and not _is_path_within(cur, root_resolved):
+                raise ManagedEnvError(f"{label} symlink points outside managed root: {cur}")
+
+    if target.is_symlink() and allowed_root is not None and not _is_path_within(target, allowed_root):
+        raise ManagedEnvError(f"{label} symlink points outside managed root: {target}")
+
+    if target.exists() and not target.is_dir():
+        raise ManagedEnvError(f"{label} path exists and is not a directory: {target}")
+
+    if must_exist:
+        try:
+            target.mkdir(parents=True, exist_ok=True)
+        except OSError as exc:
+            raise ManagedEnvError(f"Cannot create {label} directory {target}: {exc}") from exc
+        if allowed_root is not None and not _is_path_within(target, allowed_root):
+            raise ManagedEnvError(f"{label} resolved outside managed root: {target}")
+        try:
+            with tempfile.NamedTemporaryFile(dir=str(target), prefix=".agy-probe-", delete=True):
+                pass
+        except OSError as exc:
+            raise ManagedEnvError(f"{label} directory is not writable ({target}): {exc}") from exc
+        return str(target)
+
+    if target.exists():
+        if not os.access(str(target), os.W_OK | os.X_OK):
+            raise ManagedEnvError(f"{label} directory is not writable: {target}")
+        try:
+            with tempfile.NamedTemporaryFile(dir=str(target), prefix=".agy-probe-", delete=True):
+                pass
+        except OSError as exc:
+            raise ManagedEnvError(f"{label} directory is not writable ({target}): {exc}") from exc
+    else:
+        ancestor = target.parent
+        while not ancestor.exists() and ancestor != ancestor.parent:
+            ancestor = ancestor.parent
+        if ancestor.exists():
+            if not ancestor.is_dir():
+                raise ManagedEnvError(f"{label} parent is not a directory: {ancestor}")
+            if not os.access(str(ancestor), os.W_OK | os.X_OK):
+                raise ManagedEnvError(f"{label} parent directory is not writable: {ancestor}")
+    return str(target)
+
+
+def _resolve_trusted_project_cache_root(
+    bus_dir: Path,
+    project_root: Path,
+    *,
+    create: bool = False,
+) -> tuple[Path, Path]:
+    """Verify `<bus_dir>/cache` and `<bus_dir>/cache/<project_id>` stay strictly inside trusted bus_dir."""
+    bus_real = Path(os.path.realpath(str(bus_dir)))
+    cache_base = bus_real / "cache"
+    if cache_base.is_symlink():
+        raise ManagedEnvError(f"Bus cache root is a symlink: {cache_base}")
+    if cache_base.exists() and not cache_base.is_dir():
+        raise ManagedEnvError(f"Bus cache root exists and is not a directory: {cache_base}")
+    if not _is_path_within(cache_base, bus_real):
+        raise ManagedEnvError(f"Bus cache root escapes trusted bus_dir: {cache_base}")
+    if create:
+        try:
+            cache_base.mkdir(exist_ok=True)
+        except OSError as exc:
+            raise ManagedEnvError(f"Cannot create bus cache root {cache_base}: {exc}") from exc
+        if cache_base.is_symlink() or not cache_base.is_dir() or not _is_path_within(cache_base, bus_real):
+            raise ManagedEnvError(f"Bus cache root failed post-create verification: {cache_base}")
+
+    proj_cache = cache_base / project_cache_id(project_root)
+    if proj_cache.is_symlink():
+        raise ManagedEnvError(f"Project cache root is a symlink: {proj_cache}")
+    if proj_cache.exists() and not proj_cache.is_dir():
+        raise ManagedEnvError(f"Project cache root exists and is not a directory: {proj_cache}")
+    if not _is_path_within(proj_cache, cache_base) or not _is_path_within(proj_cache, bus_real):
+        raise ManagedEnvError(f"Project cache root escapes trusted bus_dir: {proj_cache}")
+    if create:
+        try:
+            proj_cache.mkdir(exist_ok=True)
+        except OSError as exc:
+            raise ManagedEnvError(f"Cannot create project cache root {proj_cache}: {exc}") from exc
+        if (
+            proj_cache.is_symlink()
+            or not proj_cache.is_dir()
+            or not _is_path_within(proj_cache, cache_base)
+            or not _is_path_within(proj_cache, bus_real)
+        ):
+            raise ManagedEnvError(f"Project cache root failed post-create verification: {proj_cache}")
+    return bus_real, proj_cache
+
+
+def build_task_env(
+    cwd: str,
+    config: WorkerConfig,
+    base_env: dict[str, str] | None = None,
+    configured_root: str | Path | None = None,
+    *,
+    override_tmpdir: str | Path | None = None,
+    skip_go_cache_setup: bool = False,
+) -> tuple[dict[str, str], list[str]]:
+    """Construct an isolated per-task environment dict with managed Go cache and TMPDIR paths.
+
+    Never mutates `os.environ` or `base_env`. Does not treat macOS inherited `TMPDIR`
+    as an explicit project override.
+    """
+    env = dict(os.environ if base_env is None else base_env)
+    notices: list[str] = []
+
+    if skip_go_cache_setup:
+        if override_tmpdir is None:
+            raise ManagedEnvError("override_tmpdir is required when skip_go_cache_setup=True")
+        tmp_path = Path(override_tmpdir)
+        env["GOPATH"] = str(tmp_path / "gopath")
+        env["GOMODCACHE"] = str(tmp_path / "gopath" / "pkg" / "mod")
+        env["GOCACHE"] = str(tmp_path / "gocache")
+        env["TMPDIR"] = str(tmp_path)
+        env["GOTMPDIR"] = str(tmp_path)
+        return env, notices
+
+    project_root = Path(db.resolve_project_root(cwd, configured_root=configured_root))
+    _bus_real, cache_root = _resolve_trusted_project_cache_root(config.bus_dir, project_root)
+
+    temp_root = project_root / ".temp"
+    if temp_root.is_symlink() and not _is_path_within(temp_root, project_root):
+        raise ManagedEnvError(f"Project .temp symlink points outside project root: {temp_root}")
+
+    proj_gopath = temp_root / "gopath"
+    proj_gocache = temp_root / "gocache"
+    proj_tmp = temp_root / "tmp"
+
+    if config.gopath:
+        explicit_gopath = Path(os.path.expanduser(config.gopath))
+        final_gopath = _check_managed_path(explicit_gopath, None, "GOPATH", must_exist=False)
+        gopath_allowed_root: Path | None = (
+            cache_root
+            if _is_path_within(explicit_gopath, cache_root)
+            else (project_root if _is_path_within(explicit_gopath, project_root) else None)
+        )
+        if not _is_path_within(explicit_gopath, project_root) and not _is_path_within(explicit_gopath, cache_root):
+            notices.append("explicit GOPATH is outside project root")
+    elif proj_gopath.exists() or proj_gopath.is_symlink():
+        gopath_allowed_root = project_root
+        final_gopath = _check_managed_path(proj_gopath, gopath_allowed_root, "GOPATH", must_exist=False)
+    else:
+        gopath_allowed_root = cache_root
+        final_gopath = _check_managed_path(cache_root / "go" / "path", gopath_allowed_root, "GOPATH", must_exist=False)
+
+    if config.gomodcache:
+        explicit_modcache = Path(os.path.expanduser(config.gomodcache))
+        final_gomodcache = _check_managed_path(explicit_modcache, None, "GOMODCACHE", must_exist=False)
+        if not _is_path_within(explicit_modcache, project_root) and not _is_path_within(explicit_modcache, cache_root):
+            notices.append("explicit GOMODCACHE is outside project root")
+    else:
+        first_gopath = next((p.strip() for p in final_gopath.split(os.pathsep) if p.strip()), "")
+        if not first_gopath:
+            raise ManagedEnvError("Cannot derive GOMODCACHE from empty GOPATH")
+        derived_mod = Path(first_gopath) / "pkg" / "mod"
+        final_gomodcache = _check_managed_path(derived_mod, gopath_allowed_root, "GOMODCACHE", must_exist=False)
+
+    if config.gocache:
+        explicit_gocache = Path(os.path.expanduser(config.gocache))
+        final_gocache = _check_managed_path(explicit_gocache, None, "GOCACHE", must_exist=False)
+        if not _is_path_within(explicit_gocache, project_root) and not _is_path_within(explicit_gocache, cache_root):
+            notices.append("explicit GOCACHE is outside project root")
+    elif proj_gocache.exists() or proj_gocache.is_symlink():
+        final_gocache = _check_managed_path(proj_gocache, project_root, "GOCACHE", must_exist=False)
+    else:
+        final_gocache = _check_managed_path(cache_root / "go" / "build", cache_root, "GOCACHE", must_exist=False)
+
+    if override_tmpdir is not None:
+        final_tmpdir = str(override_tmpdir)
+    elif config.tmpdir:
+        explicit_tmp = Path(os.path.expanduser(config.tmpdir))
+        final_tmpdir = _check_managed_path(explicit_tmp, None, "TMPDIR", must_exist=True)
+        if not _is_path_within(explicit_tmp, project_root) and not _is_path_within(explicit_tmp, cache_root):
+            notices.append("explicit TMPDIR is outside project root")
+    elif proj_tmp.exists() or proj_tmp.is_symlink():
+        final_tmpdir = _check_managed_path(proj_tmp, project_root, "TMPDIR", must_exist=True)
+    else:
+        final_tmpdir = _check_managed_path(cache_root / "tmp", cache_root, "TMPDIR", must_exist=True)
+
+    env["GOPATH"] = final_gopath
+    env["GOMODCACHE"] = final_gomodcache
+    env["GOCACHE"] = final_gocache
+    env["TMPDIR"] = final_tmpdir
+    env["GOTMPDIR"] = final_tmpdir
+    return env, notices
+
+
+def truncate_summary(
+    text: str,
+    max_chars: int = MAX_SUMMARY_CHARS,
+    *,
+    log_truncated: bool = False,
+) -> str:
     """Trim whitespace and truncate summary cleanly within max_chars."""
     cleaned = text.strip()
     if len(cleaned) <= max_chars:
         return cleaned
-    suffix = "\n...[truncated; see log_path for full output]"
+    suffix = (
+        "\n...[truncated; disk log also truncated]"
+        if log_truncated
+        else "\n...[truncated; see log_path for full output]"
+    )
     budget = max(0, max_chars - len(suffix))
     return cleaned[:budget].rstrip() + suffix
 
@@ -230,31 +612,46 @@ def truncate_git_diff_stat(text: str, max_chars: int = MAX_GIT_DIFF_CHARS) -> st
     return head_text + tail_block
 
 
-def truncate_tail_summary(text: str, max_chars: int = MAX_SUMMARY_CHARS) -> str:
+def truncate_tail_summary(
+    text: str,
+    max_chars: int = MAX_SUMMARY_CHARS,
+    *,
+    log_truncated: bool = False,
+) -> str:
     """Keep the trailing output (final conclusions, test results, tracebacks) within max_chars."""
     cleaned = text.strip()
     if len(cleaned) <= max_chars:
         return cleaned
-    prefix = "...[truncated; showing tail; see log_path for full output]\n"
+    prefix = (
+        "...[truncated; showing tail; disk log also truncated]\n"
+        if log_truncated
+        else "...[truncated; showing tail; see log_path for full output]\n"
+    )
     budget = max(0, max_chars - len(prefix))
     return prefix + cleaned[-budget:].lstrip()
 
 
-def format_shell_summary(header: str | None, output: str, max_chars: int = MAX_SUMMARY_CHARS) -> str:
+def format_shell_summary(
+    header: str | None,
+    output: str,
+    max_chars: int = MAX_SUMMARY_CHARS,
+    *,
+    log_truncated: bool = False,
+) -> str:
     """Preserve a leading status/error header while keeping the trailing shell output."""
     if not header:
-        return truncate_tail_summary(output, max_chars)
+        return truncate_tail_summary(output, max_chars, log_truncated=log_truncated)
     clean_header = header.strip()
     clean_out = output.strip()
     if not clean_out:
-        return truncate_summary(clean_header, max_chars)
+        return truncate_summary(clean_header, max_chars, log_truncated=log_truncated)
     combined = f"{clean_header}\n{clean_out}"
     if len(combined) <= max_chars:
         return combined
     tail_budget = max_chars - len(clean_header) - 1
     if tail_budget < 120:
-        return truncate_tail_summary(combined, max_chars)
-    return f"{clean_header}\n{truncate_tail_summary(clean_out, tail_budget)}"
+        return truncate_tail_summary(combined, max_chars, log_truncated=log_truncated)
+    return f"{clean_header}\n{truncate_tail_summary(clean_out, tail_budget, log_truncated=log_truncated)}"
 
 
 def finished_task_log_level(kind: str, status: str, exit_code: int | None) -> int:
@@ -740,6 +1137,7 @@ def collect_agy_capabilities(config: WorkerConfig, started_at: str) -> dict[str,
         "root_idle_timeout": config.root_idle_timeout,
         "allow_skip_permissions": config.allow_skip_permissions,
         "allow_host_commands": config.allow_host_commands,
+        "isolation": isolation.probe_isolation_backend(config.isolation),
         "models": parse_models_output(models_out),
         "agents": parse_agents_output(agents_out),
         "usage": parse_usage_output(usage_out),
@@ -749,26 +1147,75 @@ def collect_agy_capabilities(config: WorkerConfig, started_at: str) -> dict[str,
     }
 
 
-def _get_git_head(cwd: str) -> str | None:
-    """Return current HEAD commit SHA if cwd is inside a git repository, else None."""
+def _run_git_probe(
+    args: list[str],
+    *,
+    cwd: str,
+    effective_policy: str = "host",
+    project_root: str | Path | None = None,
+    task_tmp_dir: str | Path | None = None,
+    bus_dir: str | Path | None = None,
+    isolation_config: isolation.IsolationConfig | None = None,
+) -> subprocess.CompletedProcess[str] | None:
+    """Run a hardened read-only git probe, wrapped in readonly isolation for restricted tasks."""
     git_bin = shutil.which("git")
     if not git_bin or not Path(cwd).is_dir():
         return None
+    cmd = [git_bin, "-c", "core.fsmonitor=false", "-c", "core.hooksPath=/dev/null", *args]
+    git_env = {**os.environ, "GIT_OPTIONAL_LOCKS": "0"}
+    if effective_policy in ("readonly", "workspace"):
+        if project_root is None or task_tmp_dir is None or bus_dir is None or isolation_config is None:
+            return None
+        git_env["TMPDIR"] = str(task_tmp_dir)
+        try:
+            cmd, _ = isolation.wrap_command_with_isolation(
+                cmd,
+                policy="readonly",
+                project_root=project_root,
+                task_tmp_dir=task_tmp_dir,
+                bus_dir=bus_dir,
+                config=isolation_config,
+                extra_deny_dirs=(Path(__file__).resolve().parents[2],),
+            )
+        except isolation.IsolationError:
+            return None
     try:
-        proc = subprocess.run(
-            [git_bin, "rev-parse", "HEAD"],
+        return subprocess.run(
+            cmd,
             cwd=cwd,
+            env=git_env,
             capture_output=True,
             text=True,
             timeout=3,
             check=False,
         )
-        if proc.returncode == 0:
-            sha = (proc.stdout or "").strip()
-            return sha or None
-        return None
     except Exception:
         return None
+
+
+def _get_git_head(
+    cwd: str,
+    *,
+    effective_policy: str = "host",
+    project_root: str | Path | None = None,
+    task_tmp_dir: str | Path | None = None,
+    bus_dir: str | Path | None = None,
+    isolation_config: isolation.IsolationConfig | None = None,
+) -> str | None:
+    """Return current HEAD commit SHA if cwd is inside a git repository, else None."""
+    proc = _run_git_probe(
+        ["rev-parse", "HEAD"],
+        cwd=cwd,
+        effective_policy=effective_policy,
+        project_root=project_root,
+        task_tmp_dir=task_tmp_dir,
+        bus_dir=bus_dir,
+        isolation_config=isolation_config,
+    )
+    if proc is not None and proc.returncode == 0:
+        sha = (proc.stdout or "").strip()
+        return sha or None
+    return None
 
 
 def _compute_queue_wait_ms(created_at: str | None, started_at: str | None) -> int:
@@ -787,56 +1234,50 @@ def _compute_queue_wait_ms(created_at: str | None, started_at: str | None) -> in
         return -1
 
 
-def collect_git_diff_stat(cwd: str, start_head: str | None = None) -> str | None:
+def collect_git_diff_stat(
+    cwd: str,
+    start_head: str | None = None,
+    *,
+    effective_policy: str = "host",
+    project_root: str | Path | None = None,
+    task_tmp_dir: str | Path | None = None,
+    bus_dir: str | Path | None = None,
+    isolation_config: isolation.IsolationConfig | None = None,
+) -> str | None:
     """Collect a compact git status + diff stat snapshot (or committed delta if HEAD advanced)."""
-    git_bin = shutil.which("git")
-    if not git_bin or not Path(cwd).is_dir():
+    probe_kwargs: dict[str, Any] = {
+        "cwd": cwd,
+        "effective_policy": effective_policy,
+        "project_root": project_root,
+        "task_tmp_dir": task_tmp_dir,
+        "bus_dir": bus_dir,
+        "isolation_config": isolation_config,
+    }
+    status_proc = _run_git_probe(["status", "--short"], **probe_kwargs)
+    if status_proc is None or status_proc.returncode != 0:
         return None
-    try:
-        status_proc = subprocess.run(
-            [git_bin, "status", "--short"],
-            cwd=cwd,
-            capture_output=True,
-            text=True,
-            timeout=3,
-            check=False,
-        )
-        if status_proc.returncode != 0:
-            return None
-        diff_proc = subprocess.run(
-            [git_bin, "diff", "--stat"],
-            cwd=cwd,
-            capture_output=True,
-            text=True,
-            timeout=3,
-            check=False,
-        )
-        parts: list[str] = []
-        status_out = (status_proc.stdout or "").strip()
-        diff_out = (diff_proc.stdout or "").strip() if diff_proc.returncode == 0 else ""
-        if status_out:
-            parts.append(status_out)
-        if diff_out:
-            parts.append(diff_out)
-        if not parts and start_head:
-            cur_head = _get_git_head(cwd)
-            if cur_head and cur_head != start_head:
-                commit_diff = subprocess.run(
-                    [git_bin, "diff", "--stat", f"{start_head}..{cur_head}"],
-                    cwd=cwd,
-                    capture_output=True,
-                    text=True,
-                    timeout=3,
-                    check=False,
-                )
-                commit_out = (commit_diff.stdout or "").strip() if commit_diff.returncode == 0 else ""
-                if commit_out:
-                    parts.append(f"commits {start_head[:7]}..{cur_head[:7]}:\n{commit_out}")
-        if not parts:
-            return None
-        return truncate_git_diff_stat("\n\n".join(parts), MAX_GIT_DIFF_CHARS)
-    except Exception:
+    diff_proc = _run_git_probe(["diff", "--stat"], **probe_kwargs)
+    parts: list[str] = []
+    status_out = (status_proc.stdout or "").strip()
+    diff_out = (diff_proc.stdout or "").strip() if (diff_proc is not None and diff_proc.returncode == 0) else ""
+    if status_out:
+        parts.append(status_out)
+    if diff_out:
+        parts.append(diff_out)
+    if not parts and start_head:
+        cur_head = _get_git_head(**probe_kwargs)
+        if cur_head and cur_head != start_head:
+            commit_diff = _run_git_probe(["diff", "--stat", f"{start_head}..{cur_head}"], **probe_kwargs)
+            commit_out = (
+                (commit_diff.stdout or "").strip()
+                if (commit_diff is not None and commit_diff.returncode == 0)
+                else ""
+            )
+            if commit_out:
+                parts.append(f"commits {start_head[:7]}..{cur_head[:7]}:\n{commit_out}")
+    if not parts:
         return None
+    return truncate_git_diff_stat("\n\n".join(parts), MAX_GIT_DIFF_CHARS)
 
 
 def _terminate_process_tree(proc: subprocess.Popen[str], grace_seconds: float = 3.0) -> None:
@@ -975,14 +1416,28 @@ class AgyBusWorker:
             logger.debug("Auto-prune skipped/failed: %s", exc)
 
     def _open_log_file(self, log_path: str, task: dict[str, Any], cmd: list[str]) -> IO[str] | None:
+        task_id = task["id"]
+        trusted_path, mismatch_warn = db.check_trusted_task_log_path(
+            task_id,
+            log_path,
+            bus_dir=self.config.bus_dir,
+        )
+        if trusted_path is None:
+            logger.error("Refusing to open log for invalid task_id=%r: %s", task_id, mismatch_warn)
+            return None
+        if mismatch_warn:
+            logger.warning(
+                "Task %s stored log_path mismatch (%s); writing to trusted path %s instead",
+                task_id,
+                mismatch_warn,
+                trusted_path,
+            )
         try:
-            path = Path(log_path)
-            path.parent.mkdir(parents=True, exist_ok=True)
-            fh = path.open("w", encoding="utf-8", buffering=1)
+            fh, _actual_path = db.open_trusted_log_for_write(task_id, bus_dir=self.config.bus_dir)
             fh.write(
                 "\n".join(
                     [
-                        f"=== agy-bus task: {task['id']} ===",
+                        f"=== agy-bus task: {task_id} ===",
                         f"started_at: {db.utc_now_iso()}",
                         f"cwd: {task['cwd']}",
                         f"mode: {task['mode']} | use_sandbox: {task['use_sandbox']} | conversation_id: {task.get('conversation_id')}",
@@ -995,24 +1450,28 @@ class AgyBusWorker:
             )
             fh.flush()
             return fh
-        except OSError as exc:
-            logger.error("Failed opening log file for %s: %s", task["id"], exc)
+        except (OSError, PermissionError) as exc:
+            logger.error("Failed opening trusted log file for %s: %s", task_id, exc)
             return None
 
     def execute_task(self, task: dict[str, Any]) -> None:
         """Execute a single claimed task with real-time log streaming and cancellation support."""
         task_id = task["id"]
         cwd = task["cwd"]
-        canonical_cwd = db.canonicalize_cwd(cwd)
+        mutex_key = db.resolve_mutex_key(cwd)
         log_path = task["log_path"]
         effective_timeout = int(task["timeout_seconds"]) if task.get("timeout_seconds") else self.config.task_timeout
 
         kind = task.get("kind") or "agy"
         is_shell = kind == "shell"
-        is_readonly_shell = is_shell and task.get("mode") == "plan"
+        is_readonly_shell = (
+            is_shell
+            and task.get("mode") == "plan"
+            and db.is_readonly_shell_command(task.get("prompt") or "")
+        )
         exec_start_mono = time.monotonic()
         queue_ms = _compute_queue_wait_ms(task.get("created_at"), task.get("started_at"))
-        start_git_head = _get_git_head(cwd) if (not is_shell and task.get("mode") != "plan") else None
+        start_git_head: str | None = None
 
         logger.info(
             "Starting task %s kind=%s in %s (timeout=%ds queue_ms=%d)",
@@ -1034,6 +1493,11 @@ class AgyBusWorker:
         stderr_chunks: list[str] = []
         note: str | None = None
         cmd: list[str] = []
+        project_root: str | None = None
+        effective_policy: str | None = None
+        task_tmp_dir: Path | None = None
+        task_tmp_identity: tuple[int, int] | None = None
+        task_id_valid = db.is_valid_task_id(task_id)
         log_fh: IO[str] | None = None
         log_lock = threading.Lock()
         log_at_line_start = True
@@ -1052,12 +1516,12 @@ class AgyBusWorker:
                     line = "\n" + line
                 if not force and log_max_bytes > 0:
                     if log_truncated:
-                        log_omitted_lines += 1
+                        log_omitted_lines += max(1, line.count("\n"))
                         return
                     line_bytes = len(line.encode("utf-8", errors="replace"))
                     if log_bytes_written + line_bytes > log_max_bytes:
                         log_truncated = True
-                        log_omitted_lines += 1
+                        log_omitted_lines += max(1, line.count("\n"))
                         marker = (
                             f"\n...[log output truncated at {log_max_bytes} bytes; "
                             "remaining stream omitted from disk]\n"
@@ -1077,6 +1541,8 @@ class AgyBusWorker:
                     pass
                 log_at_line_start = line.endswith("\n")
         try:
+            if not task_id_valid:
+                raise isolation.IsolationError(f"Refusing invalid task_id: {task_id!r}")
             if is_shell:
                 cmd = build_shell_command(
                     task,
@@ -1100,6 +1566,69 @@ class AgyBusWorker:
                 note = "Task cancelled by user before process launch."
                 summary = truncate_summary(note)
             else:
+                project_root = db.resolve_project_root(cwd)
+                resolved_policy = isolation.resolve_effective_policy(
+                    task.get("write_policy"),
+                    project_root,
+                    self.config.isolation,
+                    cwd=cwd,
+                )
+
+                launch_cmd = cmd
+                if resolved_policy in ("readonly", "workspace"):
+                    # Check backend readiness BEFORE creating any directories or touching external paths.
+                    isolation.check_isolation_backend_ready(resolved_policy, self.config.isolation)
+                    writable_cache_dirs: tuple[Path, ...] = ()
+                    if resolved_policy == "workspace":
+                        _bus_real, cache_root = _resolve_trusted_project_cache_root(
+                            self.config.bus_dir,
+                            Path(project_root),
+                            create=True,
+                        )
+                        writable_cache_dirs = (cache_root,)
+                    task_tmp_dir, task_tmp_identity = isolation.create_private_task_tmp(
+                        self.config.bus_dir,
+                        task_id,
+                    )
+                    task_env, env_notices = build_task_env(
+                        cwd,
+                        self.config,
+                        override_tmpdir=task_tmp_dir,
+                        skip_go_cache_setup=(resolved_policy == "readonly"),
+                    )
+                    if resolved_policy == "readonly":
+                        task_env["GIT_OPTIONAL_LOCKS"] = "0"
+                    launch_cmd, _sbpl = isolation.wrap_command_with_isolation(
+                        cmd,
+                        policy=resolved_policy,
+                        project_root=project_root,
+                        task_tmp_dir=task_tmp_dir,
+                        bus_dir=self.config.bus_dir,
+                        config=self.config.isolation,
+                        writable_cache_dirs=writable_cache_dirs,
+                        extra_deny_dirs=(Path(__file__).resolve().parents[2],),
+                    )
+                    _append_log(
+                        f"[isolation] policy={resolved_policy} project_root={project_root} task_tmp={task_tmp_dir}\n",
+                        force=True,
+                    )
+                else:
+                    task_env, env_notices = build_task_env(cwd, self.config)
+
+                for env_notice in env_notices:
+                    logger.info("Task %s env notice: %s", task_id, env_notice)
+                    _append_log(f"[env] {env_notice}\n", force=True)
+
+                if not is_shell and task.get("mode") != "plan":
+                    start_git_head = _get_git_head(
+                        cwd,
+                        effective_policy=resolved_policy,
+                        project_root=project_root,
+                        task_tmp_dir=task_tmp_dir,
+                        bus_dir=self.config.bus_dir,
+                        isolation_config=self.config.isolation,
+                    )
+
                 max_attempts = 1 if is_shell else 1 + max(0, self.config.startup_retry_max)
                 effective_idle_timeout = self.config.idle_timeout
                 effective_root_idle_timeout = self.config.root_idle_timeout
@@ -1110,10 +1639,14 @@ class AgyBusWorker:
                 proc_rc: int | None = None
                 stdout = ""
                 stderr = ""
+                shell_out_buf: BoundedStreamBuffer | None = None
+                shell_err_buf: BoundedStreamBuffer | None = None
 
                 for attempt in range(max_attempts):
                     stdout_chunks = []
                     stderr_chunks = []
+                    shell_out_buf = BoundedStreamBuffer() if is_shell else None
+                    shell_err_buf = BoundedStreamBuffer() if is_shell else None
                     cancelled_by_user = False
                     timed_out = False
                     idle_timed_out = False
@@ -1122,20 +1655,79 @@ class AgyBusWorker:
                     last_output_mono = time.monotonic()
                     root_idle_since_mono: float | None = None
 
-                    proc = subprocess.Popen(
-                        cmd,
-                        cwd=cwd,
-                        stdout=subprocess.PIPE,
-                        stderr=subprocess.PIPE,
-                        text=True,
-                        encoding="utf-8",
-                        errors="replace",
-                        bufsize=1,
-                        start_new_session=True,
-                    )
+                    if is_shell:
+                        proc: subprocess.Popen[Any] = subprocess.Popen(
+                            launch_cmd,
+                            cwd=cwd,
+                            env=task_env,
+                            stdout=subprocess.PIPE,
+                            stderr=subprocess.PIPE,
+                            text=False,
+                            bufsize=0,
+                            start_new_session=True,
+                        )
+                    else:
+                        proc = subprocess.Popen(
+                            launch_cmd,
+                            cwd=cwd,
+                            env=task_env,
+                            stdout=subprocess.PIPE,
+                            stderr=subprocess.PIPE,
+                            text=True,
+                            encoding="utf-8",
+                            errors="replace",
+                            bufsize=1,
+                            start_new_session=True,
+                        )
+                    if effective_policy is None:
+                        effective_policy = resolved_policy
+                        db.set_task_effective_write_policy(
+                            task_id,
+                            effective_policy,
+                            bus_dir=self.config.bus_dir,
+                        )
                     db.set_task_pid(task_id, proc.pid, bus_dir=self.config.bus_dir)
 
-                    def _pump(pipe: IO[str] | None, target: list[str], prefix: str) -> None:
+                    def _pump_shell(pipe: IO[bytes] | None, buf: BoundedStreamBuffer, prefix: str) -> None:
+                        nonlocal last_output_mono
+                        if pipe is None:
+                            return
+                        decoder = codecs.getincrementaldecoder("utf-8")(errors="replace")
+                        at_line_start = True
+                        try:
+                            while True:
+                                chunk = pipe.read(SHELL_STREAM_READ_CHUNK_BYTES)
+                                if not chunk:
+                                    break
+                                now_p = time.monotonic()
+                                with state_lock:
+                                    last_output_mono = now_p
+                                buf.append(chunk)
+                                text_chunk = decoder.decode(chunk, final=False)
+                                if text_chunk:
+                                    if prefix:
+                                        if at_line_start:
+                                            text_chunk = prefix + text_chunk
+                                        if "\n" in text_chunk:
+                                            ends_nl = text_chunk.endswith("\n")
+                                            body = text_chunk[:-1] if ends_nl else text_chunk
+                                            text_chunk = body.replace("\n", f"\n{prefix}") + ("\n" if ends_nl else "")
+                                            at_line_start = ends_nl
+                                        else:
+                                            at_line_start = False
+                                    _append_log(text_chunk)
+                            tail_text = decoder.decode(b"", final=True)
+                            if tail_text:
+                                if prefix and at_line_start:
+                                    tail_text = prefix + tail_text
+                                _append_log(tail_text)
+                        finally:
+                            try:
+                                pipe.close()
+                            except OSError:
+                                pass
+
+                    def _pump_agy(pipe: IO[str] | None, target: list[str], prefix: str) -> None:
                         nonlocal last_output_mono, root_idle_since_mono
                         if pipe is None:
                             return
@@ -1144,25 +1736,29 @@ class AgyBusWorker:
                                 now_p = time.monotonic()
                                 with state_lock:
                                     last_output_mono = now_p
-                                    if not is_shell:
-                                        if prefix and is_root_agent_idle_line(line):
-                                            if root_idle_since_mono is None:
-                                                root_idle_since_mono = now_p
-                                        elif not prefix and _is_progress_stream_line(line):
-                                            root_idle_since_mono = None
+                                    if prefix and is_root_agent_idle_line(line):
+                                        if root_idle_since_mono is None:
+                                            root_idle_since_mono = now_p
+                                    elif not prefix and _is_progress_stream_line(line):
+                                        root_idle_since_mono = None
                                 target.append(line)
                                 if prefix:
                                     _append_log(f"{prefix}{line}")
                                 else:
-                                    _append_log(line if is_shell else format_stream_line(line))
+                                    _append_log(format_stream_line(line))
                         finally:
                             try:
                                 pipe.close()
                             except OSError:
                                 pass
 
-                    t_out = threading.Thread(target=_pump, args=(proc.stdout, stdout_chunks, ""), daemon=True)
-                    t_err = threading.Thread(target=_pump, args=(proc.stderr, stderr_chunks, "[stderr] "), daemon=True)
+                    if is_shell:
+                        assert shell_out_buf is not None and shell_err_buf is not None
+                        t_out = threading.Thread(target=_pump_shell, args=(proc.stdout, shell_out_buf, ""), daemon=True)
+                        t_err = threading.Thread(target=_pump_shell, args=(proc.stderr, shell_err_buf, "[stderr] "), daemon=True)
+                    else:
+                        t_out = threading.Thread(target=_pump_agy, args=(proc.stdout, stdout_chunks, ""), daemon=True)
+                        t_err = threading.Thread(target=_pump_agy, args=(proc.stderr, stderr_chunks, "[stderr] "), daemon=True)
                     t_out.start()
                     t_err.start()
 
@@ -1216,8 +1812,13 @@ class AgyBusWorker:
                     t_err.join(timeout=5)
 
                     proc_rc = proc.returncode
-                    stdout = "".join(stdout_chunks)
-                    stderr = "".join(stderr_chunks)
+                    if is_shell:
+                        assert shell_out_buf is not None and shell_err_buf is not None
+                        stdout = shell_out_buf.render_text()
+                        stderr = shell_err_buf.render_text()
+                    else:
+                        stdout = "".join(stdout_chunks)
+                        stderr = "".join(stderr_chunks)
 
                     if (
                         not is_shell
@@ -1262,36 +1863,54 @@ class AgyBusWorker:
                         status = "cancelled"
                         exit_code = proc_rc if proc_rc is not None else -15
                         note = "Command cancelled by user while running."
-                        summary = format_shell_summary(note, shell_output)
+                        summary = format_shell_summary(note, shell_output, log_truncated=log_truncated)
                     elif timed_out:
                         status = "failed"
                         exit_code = 124
                         note = f"Command timed out after {effective_timeout}s."
-                        summary = format_shell_summary(note, shell_output)
+                        summary = format_shell_summary(note, shell_output, log_truncated=log_truncated)
                     elif idle_timed_out:
                         status = "failed"
                         exit_code = 124
                         note = f"Command stalled with no output for {effective_idle_timeout}s."
-                        summary = format_shell_summary(note, shell_output)
+                        summary = format_shell_summary(note, shell_output, log_truncated=log_truncated)
                     else:
                         exit_code = proc_rc
                         if exit_code == 0:
                             status = "done"
-                            summary = format_shell_summary(None, shell_output)
+                            summary = format_shell_summary(None, shell_output, log_truncated=log_truncated)
                         else:
                             status = "failed"
-                            summary = format_shell_summary(f"Command exited with code {exit_code}.", shell_output)
+                            summary = format_shell_summary(
+                                f"Command exited with code {exit_code}.",
+                                shell_output,
+                                log_truncated=log_truncated,
+                            )
                 else:
                     token_usage, denied_actions = parse_run_stats(stdout)
+
+                    def _collect_diff() -> str | None:
+                        return collect_git_diff_stat(
+                            cwd,
+                            start_head=start_git_head,
+                            effective_policy=effective_policy or "host",
+                            project_root=project_root,
+                            task_tmp_dir=task_tmp_dir,
+                            bus_dir=self.config.bus_dir,
+                            isolation_config=self.config.isolation,
+                        )
 
                     if cancelled_by_user:
                         status = "cancelled"
                         exit_code = proc_rc if proc_rc is not None else -15
                         note = "Task cancelled by user while running."
                         conv_id, partial = parse_agy_output(stdout, stderr)
-                        summary = truncate_summary(f"{note}\n{partial}" if partial and partial != "(no output)" else note)
+                        summary = truncate_summary(
+                            f"{note}\n{partial}" if partial and partial != "(no output)" else note,
+                            log_truncated=log_truncated,
+                        )
                         if task.get("mode") != "plan":
-                            git_diff_stat = collect_git_diff_stat(cwd, start_head=start_git_head)
+                            git_diff_stat = _collect_diff()
                     elif root_idle_timed_out:
                         status = "failed"
                         exit_code = 124
@@ -1300,25 +1919,34 @@ class AgyBusWorker:
                             "terminated cleanly to prevent hang. Inspect git_diff_stat and run verification via run_host_command."
                         )
                         conv_id, partial = parse_agy_output(stdout, stderr)
-                        summary = truncate_summary(f"{note}\n{partial}" if partial and partial != "(no output)" else note)
+                        summary = truncate_summary(
+                            f"{note}\n{partial}" if partial and partial != "(no output)" else note,
+                            log_truncated=log_truncated,
+                        )
                         if task.get("mode") != "plan":
-                            git_diff_stat = collect_git_diff_stat(cwd, start_head=start_git_head)
+                            git_diff_stat = _collect_diff()
                     elif timed_out:
                         status = "failed"
                         exit_code = 124
                         note = f"Task timed out after {effective_timeout}s."
                         conv_id, partial = parse_agy_output(stdout, stderr)
-                        summary = truncate_summary(f"{note}\n{partial}" if partial and partial != "(no output)" else note)
+                        summary = truncate_summary(
+                            f"{note}\n{partial}" if partial and partial != "(no output)" else note,
+                            log_truncated=log_truncated,
+                        )
                         if task.get("mode") != "plan":
-                            git_diff_stat = collect_git_diff_stat(cwd, start_head=start_git_head)
+                            git_diff_stat = _collect_diff()
                     elif idle_timed_out:
                         status = "failed"
                         exit_code = 124
                         note = f"Task stalled with no output for {effective_idle_timeout}s."
                         conv_id, partial = parse_agy_output(stdout, stderr)
-                        summary = truncate_summary(f"{note}\n{partial}" if partial and partial != "(no output)" else note)
+                        summary = truncate_summary(
+                            f"{note}\n{partial}" if partial and partial != "(no output)" else note,
+                            log_truncated=log_truncated,
+                        )
                         if task.get("mode") != "plan":
-                            git_diff_stat = collect_git_diff_stat(cwd, start_head=start_git_head)
+                            git_diff_stat = _collect_diff()
                     else:
                         exit_code = proc_rc
                         if exit_code == 0:
@@ -1332,20 +1960,34 @@ class AgyBusWorker:
                                     "Those actions did NOT run; allow them via settings permissions.allow "
                                     "or a different mode."
                                 )
-                                summary = truncate_summary(f"WARNING: {note}\n{parsed_summary}")
+                                summary = truncate_summary(
+                                    f"WARNING: {note}\n{parsed_summary}",
+                                    log_truncated=log_truncated,
+                                )
                             if task.get("mode") != "plan":
-                                git_diff_stat = collect_git_diff_stat(cwd, start_head=start_git_head)
+                                git_diff_stat = _collect_diff()
                         else:
                             conv_id, parsed_summary = parse_agy_output(stdout, stderr, prefer_error=True)
                             status = "failed"
                             prefix = f"agy exited with code {exit_code}."
-                            summary = truncate_summary(f"{prefix}\n{parsed_summary}" if parsed_summary else prefix)
+                            summary = truncate_summary(
+                                f"{prefix}\n{parsed_summary}" if parsed_summary else prefix,
+                                log_truncated=log_truncated,
+                            )
                             if is_quota_exhausted_error(stdout, stderr):
                                 logger.warning(
                                     "Quota exhausted on %s; forcing capabilities/usage refresh",
                                     task_id,
                                 )
                                 self._invalidate_capabilities_cache()
+        except isolation.IsolationError as exc:
+            exit_code = -5
+            note = f"Write isolation failed (fail-closed): {exc}"
+            summary = truncate_summary(note)
+        except ManagedEnvError as exc:
+            exit_code = -4
+            note = f"Managed environment setup failed: {exc}"
+            summary = truncate_summary(note)
         except PermissionError as exc:
             exit_code = -3
             note = str(exc)
@@ -1355,7 +1997,13 @@ class AgyBusWorker:
             note = f"Failed to launch agy: {exc}"
             summary = truncate_summary(note)
         finally:
-            if log_fh is None:
+            if task_tmp_identity is not None:
+                isolation.cleanup_private_task_tmp(
+                    self.config.bus_dir,
+                    task_id,
+                    task_tmp_identity,
+                )
+            if log_fh is None and task_id_valid:
                 log_fh = self._open_log_file(log_path, task, cmd)
             if log_fh is not None:
                 footer_lines = [
@@ -1365,6 +2013,8 @@ class AgyBusWorker:
                     f"status: {status}",
                     f"exit_code: {exit_code}",
                 ]
+                if effective_policy:
+                    footer_lines.append(f"effective_write_policy: {effective_policy}")
                 if note:
                     footer_lines.append(f"note: {note}")
                 if log_truncated:
@@ -1384,17 +2034,27 @@ class AgyBusWorker:
                 except OSError:
                     pass
 
-            db.complete_task(
-                task_id=task_id,
-                status=status,
-                exit_code=exit_code,
-                summary=summary,
-                conversation_id=conv_id,
-                git_diff_stat=git_diff_stat,
-                token_usage=token_usage,
-                denied_actions=denied_actions or None,
-                bus_dir=self.config.bus_dir,
-            )
+            try:
+                completed = db.complete_task(
+                    task_id=task_id,
+                    status=status,
+                    exit_code=exit_code,
+                    summary=summary,
+                    conversation_id=conv_id,
+                    git_diff_stat=git_diff_stat,
+                    token_usage=token_usage,
+                    denied_actions=denied_actions or None,
+                    effective_write_policy=effective_policy,
+                    bus_dir=self.config.bus_dir,
+                )
+                if not completed:
+                    logger.warning(
+                        "Task %s was already finalized/recovered; ignoring late completion (status=%s)",
+                        task_id,
+                        status,
+                    )
+            except Exception:
+                logger.exception("Failed to persist completion state for task %s", task_id)
 
             run_s = round(max(0.0, time.monotonic() - exec_start_mono), 2)
             should_notify = self.config.notify and (
@@ -1405,7 +2065,7 @@ class AgyBusWorker:
 
             with self._lock:
                 if not is_readonly_shell:
-                    self._busy_cwds.discard(canonical_cwd)
+                    self._busy_cwds.discard(mutex_key)
                 self._tasks_since_prune += 1
                 active_agy = len(self._active_agy_futures)
                 active_shell = len(self._active_shell_futures)
@@ -1458,12 +2118,16 @@ class AgyBusWorker:
             if task is None:
                 break
 
-            canonical_cwd = db.canonicalize_cwd(task["cwd"])
+            mutex_key = db.resolve_mutex_key(task["cwd"])
             is_shell = (task.get("kind") or "agy") == "shell"
-            is_readonly_shell = is_shell and task.get("mode") == "plan"
+            is_readonly_shell = (
+                is_shell
+                and task.get("mode") == "plan"
+                and db.is_readonly_shell_command(task.get("prompt") or "")
+            )
             if not is_readonly_shell:
                 with self._lock:
-                    self._busy_cwds.add(canonical_cwd)
+                    self._busy_cwds.add(mutex_key)
 
             fut = executor.submit(self.execute_task, task)
             target_pool = self._active_shell_futures if is_shell else self._active_agy_futures
@@ -1483,45 +2147,51 @@ class AgyBusWorker:
         return dispatched
 
     def run_forever(self) -> None:
-        """Recover stale tasks, publish capabilities, and poll until stop() or SIGINT/SIGTERM."""
-        db.init_db(self.config.bus_dir)
-        recovered = db.recover_stale_tasks(bus_dir=self.config.bus_dir)
-        if recovered:
-            logger.warning("Recovered %d stale 'running' task(s) as 'failed'.", recovered)
+        """Acquire single-worker lock, recover stale tasks, publish capabilities, and poll until stop()."""
+        isolation.validate_config(self.config.isolation)
+        instance_lock = WorkerInstanceLock(self.config.bus_dir)
+        instance_lock.acquire()
+        try:
+            db.init_db(self.config.bus_dir)
+            recovered = db.recover_stale_tasks(bus_dir=self.config.bus_dir)
+            if recovered:
+                logger.warning("Recovered %d stale 'running' task(s) as 'failed'.", recovered)
 
-        self._refresh_capabilities_if_needed(force=True)
-        self._prune_if_needed()
+            self._refresh_capabilities_if_needed(force=True)
+            self._prune_if_needed()
 
-        total_workers = self.config.max_workers + self.config.max_shell_workers
-        logger.info(
-            "Worker started (bus_dir=%s, agy_bin=%s, max_workers=%d, max_shell_workers=%d, poll=%.2fs, timeout=%ds, notify=%s, allow_skip_permissions=%s)",
-            self.config.bus_dir,
-            self.config.agy_bin,
-            self.config.max_workers,
-            self.config.max_shell_workers,
-            self.config.poll_interval,
-            self.config.task_timeout,
-            self.config.notify,
-            self.config.allow_skip_permissions,
-        )
+            total_workers = self.config.max_workers + self.config.max_shell_workers
+            logger.info(
+                "Worker started (bus_dir=%s, agy_bin=%s, max_workers=%d, max_shell_workers=%d, poll=%.2fs, timeout=%ds, notify=%s, allow_skip_permissions=%s)",
+                self.config.bus_dir,
+                self.config.agy_bin,
+                self.config.max_workers,
+                self.config.max_shell_workers,
+                self.config.poll_interval,
+                self.config.task_timeout,
+                self.config.notify,
+                self.config.allow_skip_permissions,
+            )
 
-        with ThreadPoolExecutor(max_workers=total_workers, thread_name_prefix="agy-worker") as executor:
-            while not self._shutdown.is_set():
-                self._refresh_capabilities_if_needed(force=False)
-                self._prune_if_needed()
-                try:
-                    dispatched = self._poll_and_dispatch(executor)
-                except Exception as exc:
-                    logger.exception("Error in worker poll loop: %s", exc)
-                    dispatched = 0
+            with ThreadPoolExecutor(max_workers=total_workers, thread_name_prefix="agy-worker") as executor:
+                while not self._shutdown.is_set():
+                    self._refresh_capabilities_if_needed(force=False)
+                    self._prune_if_needed()
+                    try:
+                        dispatched = self._poll_and_dispatch(executor)
+                    except Exception as exc:
+                        logger.exception("Error in worker poll loop: %s", exc)
+                        dispatched = 0
 
-                if dispatched == 0:
-                    self._shutdown.wait(timeout=self.config.poll_interval)
-                else:
-                    self._shutdown.wait(timeout=0.05)
+                    if dispatched == 0:
+                        self._shutdown.wait(timeout=self.config.poll_interval)
+                    else:
+                        self._shutdown.wait(timeout=0.05)
 
-            logger.info("Shutdown requested; waiting for in-flight tasks to finish...")
-        logger.info("Worker stopped cleanly.")
+                logger.info("Shutdown requested; waiting for in-flight tasks to finish...")
+            logger.info("Worker stopped cleanly.")
+        finally:
+            instance_lock.release()
 
 
 def main() -> None:
@@ -1540,7 +2210,11 @@ def main() -> None:
     signal.signal(signal.SIGINT, _handle_signal)
     if hasattr(signal, "SIGTERM"):
         signal.signal(signal.SIGTERM, _handle_signal)
-    worker.run_forever()
+    try:
+        worker.run_forever()
+    except (WorkerLockError, isolation.IsolationError) as exc:
+        logger.error("%s", exc)
+        sys.exit(2)
 
 
 if __name__ == "__main__":
