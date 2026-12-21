@@ -1,5 +1,18 @@
 # agy-bus 演进与观察计划
 
+## 已落地加固（2026-12-21 · 第一阶段 A1–A6）
+
+按照 `docs/WORKER-HARDENING.zh-CN.md` 第一阶段要求，完成 6 项核心加固并通过隔离环境回归验收：
+
+1. **受管 Go 缓存与临时目录（A1）**：Worker 为每个任务自动注入项目级 `GOPATH` / `GOMODCACHE` / `GOCACHE` / `TMPDIR` / `GOTMPDIR`（优先复用项目内 `.temp/{gopath,gocache,tmp}`，否则使用 `<bus_dir>/cache/<project_id>/`），不污染 `~/go` 与 Worker 自身环境，拒绝外指符号链接与不可写路径。
+2. **只读并发收紧与项目级互斥（A2）**：统一 `db.classify_readonly_shell_command` 分类器，未通过只读校验的 `read_only=True` 降级为串行执行并返回 `read_only_downgraded=True` / `read_only_reason`；调度互斥键收敛至项目根（尊重 `GIT_CEILING_DIRECTORIES`）；`enqueue_task` 与 `run_host_command` 的 MCP 注解更新为 `destructiveHint=True, openWorldHint=True`。
+3. **单 Worker 排他锁与终态写保护（A3）**：新增 `<bus_dir>/worker.lock` 非阻塞排他锁（重复启动退出码 2）、`db.complete_task` 条件终态写回，以及 `cli restart/update` 运行中任务检查与 `launchctl unload` 退出码校验。
+4. **Shell 有界流式缓冲（A4）**：新增 `BoundedStreamBuffer`（16 KiB 分块读取、64 KiB 内存预算、增量 UTF-8 解码与首尾字符边界修剪），磁盘日志截断时不再误导性提示“见 log_path 查看完整输出”。
+5. **任务日志路径收口（A5）**：集中校验 `<bus_dir>/logs/<task_id>.log` 并基于 `dir_fd + O_NOFOLLOW` 执行读写与清理，`prune_tasks` 输出 `planned_logs/deleted_logs/missing_logs/rejected_logs/failed_logs`。
+6. **CI 轮询脚本参数校验（A6）**：`scripts/wait_pr_ci.sh` 在 `shift 2` 前校验缺失值、非负 `--interval` 与正整数 `--max-polls`，非法入参直接退出码 2 且不调用 `gh`。
+
+> **第二阶段（B1–B3 · 2026-12-21）**：已完成 macOS `sandbox-exec`（Seatbelt）项目级写入隔离原型验证、策略与授权模型实现（`src/agy_bus/isolation.py`，支持 `readonly` / `workspace` / `host`、Worker 侧根目录白名单、控制区保护、每任务独立临时目录及 fail-closed），并在 macOS 27.2.1 (arm64) 真机隔离树通过 B3.1–B3.8 验收。因 `/usr/bin/sandbox-exec` 为 Apple 已弃用接口且本次未切换线上 LaunchAgent，按文档约束默认策略保持 `AGY_DEFAULT_WRITE_POLICY=host`（显式 opt-in 启用）。
+
 ## 已落地优化（2026-12-20）
 
 基于 2026-12-18 ~ 2026-12-20 期间 `bus.db` 664 条活跃任务记录（`shell` 658 条、`agy` 6 条；12-17 重启后累计完成 784 条，连续运行约 72 小时零崩溃、排队等待 P50 仅 0.13s、`agy` 100% 成功且缓存命中率 88.7%）的复盘，已完成以下 4 项改进并重启 Worker 生效：

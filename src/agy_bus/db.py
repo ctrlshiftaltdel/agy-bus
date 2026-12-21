@@ -5,18 +5,22 @@ from __future__ import annotations
 from contextlib import contextmanager
 import json
 import os
+import re
+import shlex
 import sqlite3
+import stat
 import threading
 import time
 import uuid
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from typing import Any, Iterable, Iterator
+from typing import Any, IO, Iterable, Iterator
 
 VALID_STATUSES = ("pending", "running", "done", "failed", "cancelled")
 VALID_MODES = ("accept-edits", "auto", "plan")
 VALID_EFFORTS = ("low", "medium", "high", "xhigh", "max")
 VALID_KINDS = ("agy", "shell")
+VALID_WRITE_POLICIES = ("readonly", "workspace", "host")
 
 _INIT_LOCK = threading.Lock()
 _INITIALIZED_DB_PATHS: set[Path] = set()
@@ -33,7 +37,81 @@ def canonicalize_cwd(cwd: str) -> str:
     return os.path.realpath(expanded)
 
 
+def _git_ceiling_dirs() -> set[Path]:
+    raw = os.environ.get("GIT_CEILING_DIRECTORIES", "")
+    if not raw:
+        return set()
+    ceilings: set[Path] = set()
+    for entry in raw.split(os.pathsep):
+        cleaned = entry.strip()
+        if cleaned:
+            try:
+                ceilings.add(Path(canonicalize_cwd(cleaned)))
+            except OSError:
+                continue
+    return ceilings
+
+
+def resolve_project_root(cwd: str, configured_root: str | Path | None = None) -> str:
+    """Resolve the canonical project root for an existing working directory without spawning git.
+
+    Priority:
+    1. Nearest ancestor (including cwd) containing a `.git` directory or `.git` file (worktree),
+       respecting `GIT_CEILING_DIRECTORIES` when set.
+    2. `configured_root` if it exists and is an ancestor of (or equal to) cwd.
+    3. Nearest ancestor (within `GIT_CEILING_DIRECTORIES`) containing `go.work` or `go.mod`.
+    4. Canonicalized cwd.
+
+    Raises FileNotFoundError if cwd does not exist or is not a directory.
+    """
+    canonical = Path(canonicalize_cwd(cwd))
+    if not canonical.is_dir():
+        raise FileNotFoundError(f"Working directory does not exist: {cwd}")
+
+    ceilings = _git_ceiling_dirs()
+    ancestors: list[Path] = []
+    for candidate in (canonical, *canonical.parents):
+        if candidate in ceilings and candidate != canonical:
+            break
+        ancestors.append(candidate)
+        if candidate in ceilings:
+            break
+
+    for candidate in ancestors:
+        if (candidate / ".git").exists():
+            return str(candidate)
+
+    if configured_root is not None and str(configured_root).strip():
+        cfg_path = Path(canonicalize_cwd(str(configured_root)))
+        if cfg_path.is_dir() and (canonical == cfg_path or cfg_path in canonical.parents):
+            return str(cfg_path)
+
+    for candidate in ancestors:
+        if (candidate / "go.work").is_file() or (candidate / "go.mod").is_file():
+            return str(candidate)
+
+    return str(canonical)
+
+
+def resolve_mutex_key(cwd: str, configured_root: str | Path | None = None) -> str:
+    """Return the canonical project-level mutex key for scheduling, falling back to canonical cwd."""
+    try:
+        return resolve_project_root(cwd, configured_root=configured_root)
+    except OSError:
+        return canonicalize_cwd(cwd)
+
+
 DEFAULT_BUS_DIR = Path(__file__).resolve().parents[2] / ".agy_bus"
+TASK_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
+
+
+def is_valid_task_id(task_id: Any) -> bool:
+    """Return True only if task_id is a safe single-component identifier without traversal."""
+    if not isinstance(task_id, str) or not task_id:
+        return False
+    if ".." in task_id or "/" in task_id or "\\" in task_id or "\x00" in task_id:
+        return False
+    return bool(TASK_ID_RE.match(task_id))
 
 
 def get_bus_dir(bus_dir: str | Path | None = None) -> Path:
@@ -59,6 +137,432 @@ def get_db_path(bus_dir: str | Path | None = None) -> Path:
 def get_logs_dir(bus_dir: str | Path | None = None) -> Path:
     """Return the path to the logs directory."""
     return get_bus_dir(bus_dir) / "logs"
+
+
+def get_trusted_task_log_path(task_id: str, bus_dir: str | Path | None = None) -> Path:
+    """Derive the sole trusted task log path under `<bus_dir>/logs/<task_id>.log`."""
+    if not is_valid_task_id(task_id):
+        raise ValueError(f"Invalid task_id for log path: {task_id!r}")
+    return get_logs_dir(bus_dir) / f"{task_id}.log"
+
+
+def check_trusted_task_log_path(
+    task_id: str,
+    stored_log_path: str | None = None,
+    bus_dir: str | Path | None = None,
+) -> tuple[Path | None, str | None]:
+    """Validate task_id and check whether stored_log_path matches the trusted log path."""
+    if not is_valid_task_id(task_id):
+        return None, f"invalid task_id: {task_id!r}"
+    trusted = get_trusted_task_log_path(task_id, bus_dir=bus_dir)
+    if stored_log_path:
+        norm_stored = os.path.normpath(os.path.expanduser(str(stored_log_path).strip()))
+        if norm_stored != str(trusted):
+            return trusted, "stored log_path does not match trusted task log location"
+    return trusted, None
+
+
+def open_trusted_logs_dir_fd(bus_dir: str | Path | None = None, *, create: bool = False) -> int:
+    """Open `<bus_dir>/logs` without following symlinks and verify it is a real directory."""
+    base = get_bus_dir(bus_dir)
+    logs_dir = base / "logs"
+    if create:
+        base.mkdir(parents=True, exist_ok=True)
+        if logs_dir.is_symlink():
+            raise PermissionError(f"Refusing symlink logs directory: {logs_dir}")
+        logs_dir.mkdir(exist_ok=True)
+    elif logs_dir.is_symlink():
+        raise PermissionError(f"Refusing symlink logs directory: {logs_dir}")
+
+    flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0)
+    try:
+        dir_fd = os.open(str(logs_dir), flags)
+    except OSError as exc:
+        if exc.errno in (getattr(os, "ELOOP", 62), getattr(os, "ENOTDIR", 20)):
+            raise PermissionError(f"Refusing untrusted logs directory: {logs_dir}") from exc
+        raise
+    try:
+        st = os.fstat(dir_fd)
+        if not stat.S_ISDIR(st.st_mode):
+            raise PermissionError(f"Logs path is not a directory: {logs_dir}")
+    except Exception:
+        os.close(dir_fd)
+        raise
+    return dir_fd
+
+
+def open_trusted_log_for_write(task_id: str, bus_dir: str | Path | None = None) -> tuple[IO[str], Path]:
+    """Create and open a new trusted task log without following symlinks or truncating existing files."""
+    if not is_valid_task_id(task_id):
+        raise PermissionError(f"Refusing invalid task_id for log write: {task_id!r}")
+    trusted_path = get_trusted_task_log_path(task_id, bus_dir=bus_dir)
+    dir_fd = open_trusted_logs_dir_fd(bus_dir, create=True)
+    try:
+        flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0)
+        fd = os.open(trusted_path.name, flags, 0o600, dir_fd=dir_fd)
+    finally:
+        os.close(dir_fd)
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise PermissionError(f"Refusing non-regular log target: {trusted_path}")
+        return os.fdopen(fd, "w", encoding="utf-8", buffering=1), trusted_path
+    except Exception:
+        os.close(fd)
+        raise
+
+
+def open_trusted_log_for_read(
+    task_id: str,
+    bus_dir: str | Path | None = None,
+    *,
+    binary: bool = False,
+) -> tuple[IO[Any], Path]:
+    """Open an existing trusted task log for reading without following symlinks."""
+    if not is_valid_task_id(task_id):
+        raise PermissionError(f"Refusing invalid task_id for log read: {task_id!r}")
+    trusted_path = get_trusted_task_log_path(task_id, bus_dir=bus_dir)
+    dir_fd = open_trusted_logs_dir_fd(bus_dir, create=False)
+    try:
+        flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+        try:
+            fd = os.open(trusted_path.name, flags, dir_fd=dir_fd)
+        except OSError as exc:
+            if exc.errno == getattr(os, "ELOOP", 62):
+                raise PermissionError(f"Refusing symlink log file: {trusted_path}") from exc
+            raise
+    finally:
+        os.close(dir_fd)
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise PermissionError(f"Refusing non-regular log file: {trusted_path}")
+        if binary:
+            return os.fdopen(fd, "rb"), trusted_path
+        return os.fdopen(fd, "r", encoding="utf-8", errors="replace"), trusted_path
+    except Exception:
+        os.close(fd)
+        raise
+
+
+def verify_trusted_service_log_target(
+    filename: str,
+    bus_dir: str | Path | None = None,
+    *,
+    create_dir: bool = False,
+) -> Path:
+    """Verify that `<bus_dir>/logs/<filename>` is inside a non-symlink logs dir and not a symlink."""
+    if not filename or "/" in filename or "\\" in filename or ".." in filename or "\x00" in filename:
+        raise PermissionError(f"Invalid service log filename: {filename!r}")
+    dir_fd = open_trusted_logs_dir_fd(bus_dir, create=create_dir)
+    try:
+        try:
+            st = os.lstat(filename, dir_fd=dir_fd)
+        except FileNotFoundError:
+            return get_logs_dir(bus_dir) / filename
+        if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode):
+            raise PermissionError(f"Refusing untrusted service log file: {filename}")
+        return get_logs_dir(bus_dir) / filename
+    finally:
+        os.close(dir_fd)
+
+
+_SAFE_READONLY_BINS = frozenset(
+    {
+        "ls", "ll", "pwd", "cat", "head", "tail", "wc",
+        "grep", "egrep", "fgrep", "ps", "which", "type",
+        "stat", "file", "du", "df", "uname", "date", "printenv",
+        "echo", "printf", "true", "false", "uniq", "cut", "tr",
+        "basename", "dirname", "realpath", "readlink", "id", "whoami", "hostname",
+    }
+)
+_READONLY_GIT_SUBCOMMANDS = frozenset(
+    {
+        "status", "log", "diff", "show", "rev-parse", "describe",
+        "ls-files", "ls-tree", "blame", "shortlog", "cat-file",
+        "merge-base", "name-rev", "for-each-ref", "show-ref", "rev-list",
+    }
+)
+_READONLY_GIT_BRANCH_FLAGS = frozenset(
+    {"-a", "--all", "-r", "--remotes", "-v", "-vv", "--verbose", "--show-current", "-l", "--list"}
+)
+_READONLY_GH_PAIRS = frozenset(
+    {
+        ("pr", "view"), ("pr", "list"), ("pr", "checks"), ("pr", "diff"), ("pr", "status"),
+        ("issue", "list"), ("issue", "view"), ("issue", "status"),
+        ("run", "list"), ("run", "view"),
+        ("release", "list"), ("release", "view"),
+        ("repo", "view"), ("repo", "list"),
+    }
+)
+_UNSAFE_FIND_FLAGS = frozenset(
+    {"-delete", "-exec", "-execdir", "-ok", "-okdir", "-fprint", "-fprintf", "-fls"}
+)
+_SAFE_STDERR_REDIR_RE = re.compile(r"(?:^|\s)2>(?:&1|/dev/null)(?=\s|$|&&|\|\||;|\|)")
+
+
+def _trusted_wait_pr_ci_paths() -> set[Path]:
+    """Return canonical paths of trusted wait_pr_ci.sh scripts in the install directory."""
+    candidates: set[Path] = set()
+    default_script = (Path(__file__).resolve().parents[2] / "scripts" / "wait_pr_ci.sh").resolve()
+    if default_script.is_file():
+        candidates.add(default_script)
+    env_install = os.environ.get("AGY_BUS_INSTALL_DIR")
+    if env_install and env_install.strip():
+        custom_script = (Path(os.path.expanduser(env_install.strip())) / "scripts" / "wait_pr_ci.sh").resolve()
+        if custom_script.is_file():
+            candidates.add(custom_script)
+    return candidates
+
+
+def _is_trusted_wait_pr_ci_script(raw_path: str) -> bool:
+    """Return True only when raw_path resolves to the installed wait_pr_ci.sh script."""
+    if not raw_path or not raw_path.strip():
+        return False
+    if Path(raw_path).name != "wait_pr_ci.sh":
+        return False
+    try:
+        resolved = Path(os.path.expanduser(raw_path.strip())).resolve()
+    except OSError:
+        return False
+    return resolved in _trusted_wait_pr_ci_paths()
+
+
+def _split_shell_segments(command: str) -> list[str] | None:
+    """Split a single-line shell command on &&, ||, ;, | outside quotes; return None on unsafe syntax."""
+    if "\n" in command or "\r" in command:
+        return None
+    cleaned = _SAFE_STDERR_REDIR_RE.sub(" ", command.strip())
+    if not cleaned:
+        return None
+
+    segments: list[str] = []
+    buf: list[str] = []
+    quote: str | None = None
+    i = 0
+    n = len(cleaned)
+    while i < n:
+        ch = cleaned[i]
+        if quote == "'":
+            if ch == "'":
+                quote = None
+            buf.append(ch)
+            i += 1
+            continue
+        if quote == '"':
+            if ch == "\\" and i + 1 < n:
+                buf.append(ch)
+                buf.append(cleaned[i + 1])
+                i += 2
+                continue
+            if ch == "`" or (ch == "$" and i + 1 < n and cleaned[i + 1] == "("):
+                return None
+            if ch == '"':
+                quote = None
+            buf.append(ch)
+            i += 1
+            continue
+        if ch in ("'", '"'):
+            quote = ch
+            buf.append(ch)
+            i += 1
+            continue
+        if ch == "\\" and i + 1 < n:
+            buf.append(ch)
+            buf.append(cleaned[i + 1])
+            i += 2
+            continue
+        if ch in (">", "<", "`", "(", ")", "{", "}"):
+            return None
+        if ch == "$" and i + 1 < n and cleaned[i + 1] == "(":
+            return None
+        if ch == ";":
+            seg = "".join(buf).strip()
+            if not seg:
+                return None
+            segments.append(seg)
+            buf = []
+            i += 1
+            continue
+        if ch == "&":
+            if i + 1 < n and cleaned[i + 1] == "&":
+                seg = "".join(buf).strip()
+                if not seg:
+                    return None
+                segments.append(seg)
+                buf = []
+                i += 2
+                continue
+            return None
+        if ch == "|":
+            seg = "".join(buf).strip()
+            if not seg:
+                return None
+            segments.append(seg)
+            buf = []
+            i += 2 if (i + 1 < n and cleaned[i + 1] == "|") else 1
+            continue
+        buf.append(ch)
+        i += 1
+
+    if quote is not None:
+        return None
+    tail = "".join(buf).strip()
+    if not tail:
+        return None
+    segments.append(tail)
+    return segments
+
+
+def _is_readonly_segment(segment: str) -> tuple[bool, str | None]:
+    try:
+        tokens = shlex.split(segment)
+    except ValueError:
+        return False, "unbalanced shell quotes"
+    if not tokens or "=" in tokens[0]:
+        return False, "environment assignment or empty command"
+    raw_cmd = tokens[0]
+    cmd = Path(raw_cmd).name
+    args = tokens[1:]
+
+    if cmd in _SAFE_READONLY_BINS:
+        return True, None
+    if cmd == "wait_pr_ci.sh":
+        if _is_trusted_wait_pr_ci_script(raw_cmd):
+            return True, None
+        return False, "untrusted wait_pr_ci.sh path"
+    if cmd in ("bash", "sh") and args and Path(args[0]).name == "wait_pr_ci.sh":
+        if _is_trusted_wait_pr_ci_script(args[0]):
+            return True, None
+        return False, "untrusted wait_pr_ci.sh path"
+    if cmd == "env":
+        if not args or all(tok in ("-0", "--null") for tok in args):
+            return True, None
+        return False, "env with arguments may execute another command"
+    if cmd == "sort":
+        for tok in args:
+            if tok == "--":
+                break
+            if tok in ("-o", "--output", "--compress-program", "-T", "--temporary-directory"):
+                return False, f"sort option {tok} can write files or execute commands"
+            if tok.startswith(("--output=", "--compress-program=", "--temporary-directory=")):
+                return False, "sort option can write files or execute commands"
+            if tok.startswith("-") and not tok.startswith("--") and ("o" in tok[1:] or "T" in tok[1:]):
+                return False, f"sort option {tok} can write files"
+        return True, None
+    if cmd == "rg":
+        for tok in args:
+            if tok == "--":
+                break
+            if tok in ("--pre", "--pre-glob") or tok.startswith(("--pre=", "--pre-glob=")):
+                return False, "rg preprocessor option can execute external commands"
+        return True, None
+    if cmd == "fd":
+        for tok in args:
+            if tok == "--":
+                break
+            if tok in ("-x", "--exec", "-X", "--exec-batch"):
+                return False, "fd exec option can execute external commands"
+        return True, None
+    if cmd == "sed":
+        has_quiet = False
+        for tok in args:
+            if tok == "--":
+                break
+            if tok in ("-n", "--quiet", "--silent"):
+                has_quiet = True
+            elif tok == "--in-place" or tok.startswith("--in-place="):
+                return False, "sed in-place option modifies files"
+            elif tok.startswith("-") and not tok.startswith("--") and "i" in tok[1:]:
+                return False, "sed in-place option modifies files"
+        if has_quiet:
+            return True, None
+        return False, "sed without -n/--quiet is not classified as read-only"
+    if cmd == "find":
+        if any(tok in _UNSAFE_FIND_FLAGS for tok in args):
+            return False, "find contains mutating or exec option"
+        return True, None
+    if cmd == "git":
+        idx = 0
+        while idx < len(args):
+            tok = args[idx]
+            if tok in ("-C", "--git-dir", "--work-tree"):
+                idx += 2
+                continue
+            if tok in ("--no-pager", "-P") or tok.startswith(("--git-dir=", "--work-tree=")):
+                idx += 1
+                continue
+            if tok in ("-c", "--config-env", "--exec-path") or tok.startswith(
+                ("-c", "--config-env=", "--exec-path=")
+            ):
+                return False, f"git global option {tok} is not classified as read-only"
+            break
+        if idx >= len(args):
+            return False, "missing git subcommand"
+        sub = args[idx]
+        rest = args[idx + 1 :]
+        for tok in rest:
+            if tok in ("--ext-diff", "--output", "--textconv") or tok.startswith("--output="):
+                return False, f"git option {tok} can write files or run external helpers"
+        if sub in _READONLY_GIT_SUBCOMMANDS:
+            return True, None
+        if sub == "branch":
+            if not rest:
+                return True, None
+            i = 0
+            while i < len(rest):
+                tok = rest[i]
+                if tok in _READONLY_GIT_BRANCH_FLAGS:
+                    i += 1
+                elif tok in ("--merged", "--no-merged", "--contains"):
+                    i += 2 if (i + 1 < len(rest) and not rest[i + 1].startswith("-")) else 1
+                else:
+                    return False, f"git branch option {tok} is not classified as read-only"
+            return True, None
+        if sub == "worktree":
+            if bool(rest) and rest[0] == "list":
+                return True, None
+            return False, "only git worktree list is read-only"
+        if sub == "remote":
+            if (not rest) or rest in (["-v"], ["--verbose"]) or rest[0] in ("show", "get-url"):
+                return True, None
+            return False, "git remote subcommand is not read-only"
+        if sub == "tag":
+            if not rest:
+                return True, None
+            if any(t in ("-l", "--list") for t in rest) and not any(
+                t in ("-d", "--delete", "-a", "-s", "-f", "--force") for t in rest
+            ):
+                return True, None
+            return False, "git tag mutation option is not read-only"
+        return False, f"git {sub} is not classified as read-only"
+    if cmd == "gh":
+        if len(args) >= 1 and args[0] == "status":
+            return True, None
+        if len(args) >= 2 and (args[0], args[1]) in _READONLY_GH_PAIRS:
+            return True, None
+        return False, "gh subcommand is not classified as read-only"
+    return False, f"command '{cmd}' is not in the verified read-only allowlist"
+
+
+def classify_readonly_shell_command(command: str) -> tuple[bool, str | None]:
+    """Return (is_verified_readonly, reason_if_not) for a shell command string."""
+    if "\n" in command or "\r" in command:
+        return False, "multi-line shell scripts are serialized conservatively"
+    segments = _split_shell_segments(command)
+    if not segments:
+        return False, "shell command uses redirection, subshell, or unsupported syntax"
+    for seg in segments:
+        ok, reason = _is_readonly_segment(seg)
+        if not ok:
+            return False, reason
+    return True, None
+
+
+def is_readonly_shell_command(command: str) -> bool:
+    """Conservatively return True only when every segment of `command` is strictly read-only."""
+    ok, _ = classify_readonly_shell_command(command)
+    return ok
 
 
 def get_capabilities_path(bus_dir: str | Path | None = None) -> Path:
@@ -147,6 +651,7 @@ def _migrate_schema(conn: sqlite3.Connection) -> None:
         ("denied_actions", "TEXT"),
         ("kind", "TEXT NOT NULL DEFAULT 'agy'"),
         ("extra_args", "TEXT"),
+        ("write_policy", "TEXT"),
     )
     for col, col_type in migrations:
         if col not in existing:
@@ -194,6 +699,7 @@ def init_db(bus_dir: str | Path | None = None) -> Path:
                     remote_agent INTEGER NOT NULL DEFAULT 0,
                     skip_permissions INTEGER NOT NULL DEFAULT 0,
                     extra_args TEXT,
+                    write_policy TEXT,
                     status TEXT NOT NULL DEFAULT 'pending',
                     exit_code INTEGER,
                     summary TEXT,
@@ -294,6 +800,7 @@ def enqueue_task(
     skip_permissions: bool = False,
     extra_args: Iterable[str] | None = None,
     kind: str = "agy",
+    write_policy: str | None = None,
     bus_dir: str | Path | None = None,
 ) -> dict[str, Any]:
     """Validate inputs and enqueue a new pending task."""
@@ -335,6 +842,13 @@ def enqueue_task(
         if stripped_arg:
             clean_extra_args.append(stripped_arg)
     extra_args_json = json.dumps(clean_extra_args, ensure_ascii=False) if clean_extra_args else None
+    clean_write_policy: str | None = None
+    if write_policy is not None and str(write_policy).strip():
+        clean_write_policy = str(write_policy).strip().lower()
+        if clean_write_policy not in VALID_WRITE_POLICIES:
+            raise ValueError(
+                f"write_policy must be one of {VALID_WRITE_POLICIES}, got: {write_policy!r}"
+            )
 
     normalized_cwd = canonicalize_cwd(cwd)
 
@@ -352,7 +866,7 @@ def enqueue_task(
                     model, effort, agent, add_dirs,
                     json_schema, continue_latest, timeout_seconds,
                     disable_slash_commands, settings, project,
-                    remote_agent, skip_permissions, extra_args,
+                    remote_agent, skip_permissions, extra_args, write_policy,
                     status, exit_code, summary, log_path,
                     started_at, pid, cancel_requested, git_diff_stat,
                     created_at, updated_at
@@ -361,7 +875,7 @@ def enqueue_task(
                     ?, ?, ?, ?,
                     ?, ?, ?,
                     ?, ?, ?,
-                    ?, ?, ?,
+                    ?, ?, ?, ?,
                     'pending', NULL, NULL, ?,
                     NULL, NULL, 0, NULL,
                     ?, ?
@@ -388,6 +902,7 @@ def enqueue_task(
                     1 if remote_agent else 0,
                     1 if skip_permissions else 0,
                     extra_args_json,
+                    clean_write_policy,
                     log_path,
                     now,
                     now,
@@ -420,6 +935,7 @@ def enqueue_task(
         "remote_agent": bool(remote_agent),
         "skip_permissions": bool(skip_permissions),
         "extra_args": clean_extra_args,
+        "write_policy": clean_write_policy,
         "created_at": now,
     }
 
@@ -440,23 +956,29 @@ def claim_next_task(
         if not allowed_set:
             return None
 
-    busy_set = {canonicalize_cwd(c) for c in busy_cwds if c}
+    busy_set = {resolve_mutex_key(c) for c in busy_cwds if c}
 
     with _db_conn(bus_dir) as conn:
         try:
             conn.execute("BEGIN IMMEDIATE;")
 
-            # Also guard against any running task already recorded in SQLite
-            # (read-only shell diagnostics with mode='plan' do not hold a cwd lock).
+            # Re-verify running tasks with the same read-only classifier so
+            # legacy or tampered shell mode='plan' rows still hold the project mutex.
             running_rows = conn.execute(
                 """
-                SELECT DISTINCT cwd FROM tasks
-                WHERE status = 'running'
-                  AND NOT (COALESCE(kind, 'agy') = 'shell' AND mode = 'plan');
+                SELECT cwd, kind, mode, prompt FROM tasks
+                WHERE status = 'running';
                 """
             ).fetchall()
             for r in running_rows:
-                busy_set.add(canonicalize_cwd(r["cwd"]))
+                r_kind = r["kind"] or "agy"
+                r_readonly = (
+                    r_kind == "shell"
+                    and r["mode"] == "plan"
+                    and is_readonly_shell_command(r["prompt"] or "")
+                )
+                if not r_readonly:
+                    busy_set.add(resolve_mutex_key(r["cwd"]))
 
             pending_rows = conn.execute(
                 """
@@ -467,14 +989,26 @@ def claim_next_task(
             ).fetchall()
 
             selected: sqlite3.Row | None = None
+            selected_mode: str | None = None
             for row in pending_rows:
                 row_kind = row["kind"] or "agy"
                 if allowed_set is not None and row_kind not in allowed_set:
                     continue
-                is_readonly_shell = row_kind == "shell" and row["mode"] == "plan"
-                if is_readonly_shell or canonicalize_cwd(row["cwd"]) not in busy_set:
-                    selected = row
-                    break
+                if row_kind == "shell":
+                    verified_readonly = (
+                        row["mode"] == "plan"
+                        and is_readonly_shell_command(row["prompt"] or "")
+                    )
+                    effective_mode = "plan" if verified_readonly else "accept-edits"
+                    if verified_readonly or resolve_mutex_key(row["cwd"]) not in busy_set:
+                        selected = row
+                        selected_mode = effective_mode
+                        break
+                else:
+                    if resolve_mutex_key(row["cwd"]) not in busy_set:
+                        selected = row
+                        selected_mode = row["mode"]
+                        break
 
             if selected is None:
                 conn.execute("COMMIT;")
@@ -485,11 +1019,12 @@ def claim_next_task(
                 """
                 UPDATE tasks
                 SET status = 'running',
+                    mode = ?,
                     started_at = ?,
                     updated_at = ?
                 WHERE id = ? AND status = 'pending';
                 """,
-                (now, now, selected["id"]),
+                (selected_mode, now, now, selected["id"]),
             )
             if cur.rowcount != 1:
                 conn.execute("ROLLBACK;")
@@ -553,8 +1088,12 @@ def complete_task(
     token_usage: dict[str, Any] | None = None,
     denied_actions: list[str] | None = None,
     bus_dir: str | Path | None = None,
-) -> None:
-    """Mark a running task as done, failed, or cancelled and persist summary/diff metadata."""
+) -> bool:
+    """Mark an active (running/pending) task as done, failed, or cancelled.
+
+    Uses a conditional WHERE clause so late completions cannot overwrite a task
+    that was already recovered or finalized. Returns True if updated, False otherwise.
+    """
     if status not in ("done", "failed", "cancelled"):
         raise ValueError(f"Terminal status must be 'done', 'failed', or 'cancelled', got: {status!r}")
 
@@ -565,7 +1104,7 @@ def complete_task(
     with _db_conn(bus_dir) as conn:
         try:
             conn.execute("BEGIN IMMEDIATE;")
-            conn.execute(
+            cur = conn.execute(
                 """
                 UPDATE tasks
                 SET status = ?,
@@ -577,11 +1116,13 @@ def complete_task(
                     denied_actions = COALESCE(?, denied_actions),
                     pid = NULL,
                     updated_at = ?
-                WHERE id = ?;
+                WHERE id = ? AND status IN ('running', 'pending');
                 """,
                 (status, exit_code, summary, conversation_id, git_diff_stat, usage_json, denied_json, now, task_id),
             )
+            updated = cur.rowcount == 1
             conn.execute("COMMIT;")
+            return updated
         except Exception:
             conn.execute("ROLLBACK;")
             raise
@@ -787,23 +1328,67 @@ def prune_tasks(
 
             to_delete = list(to_delete_map.values())
             deleted_tasks = len(to_delete)
+            planned_logs = len(to_delete)
             deleted_logs = 0
+            missing_logs = 0
+            rejected_logs = 0
+            failed_logs = 0
             freed_bytes = 0
 
-            for row in to_delete:
-                log_file = Path(row["log_path"])
-                if log_file.is_file():
+            dir_fd: int | None = None
+            logs_dir_rejected = False
+            logs_dir_missing = False
+            if to_delete:
+                try:
+                    dir_fd = open_trusted_logs_dir_fd(bus_dir, create=False)
+                except FileNotFoundError:
+                    logs_dir_missing = True
+                except (PermissionError, OSError):
+                    logs_dir_rejected = True
+
+            try:
+                for row in to_delete:
+                    tid = row["id"]
+                    trusted_path, mismatch_warn = check_trusted_task_log_path(
+                        tid,
+                        row["log_path"],
+                        bus_dir=bus_dir,
+                    )
+                    if trusted_path is None or mismatch_warn is not None:
+                        rejected_logs += 1
+                        continue
+                    if logs_dir_rejected:
+                        rejected_logs += 1
+                        continue
+                    if logs_dir_missing or dir_fd is None:
+                        missing_logs += 1
+                        continue
                     try:
-                        size = log_file.stat().st_size
+                        st = os.lstat(trusted_path.name, dir_fd=dir_fd)
+                    except FileNotFoundError:
+                        missing_logs += 1
+                        continue
                     except OSError:
-                        size = 0
-                    freed_bytes += size
-                    deleted_logs += 1
-                    if not dry_run:
-                        try:
-                            log_file.unlink()
-                        except OSError:
-                            pass
+                        failed_logs += 1
+                        continue
+                    if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode):
+                        rejected_logs += 1
+                        continue
+                    if dry_run:
+                        freed_bytes += st.st_size
+                        deleted_logs += 1
+                        continue
+                    try:
+                        os.unlink(trusted_path.name, dir_fd=dir_fd)
+                        freed_bytes += st.st_size
+                        deleted_logs += 1
+                    except FileNotFoundError:
+                        missing_logs += 1
+                    except OSError:
+                        failed_logs += 1
+            finally:
+                if dir_fd is not None:
+                    os.close(dir_fd)
 
             if not dry_run and to_delete:
                 conn.executemany(
@@ -817,7 +1402,11 @@ def prune_tasks(
 
     return {
         "deleted_tasks": deleted_tasks,
+        "planned_logs": planned_logs,
         "deleted_logs": deleted_logs,
+        "missing_logs": missing_logs,
+        "rejected_logs": rejected_logs,
+        "failed_logs": failed_logs,
         "freed_bytes": freed_bytes,
         "dry_run": bool(dry_run),
         "keep_days": safe_days,

@@ -2106,14 +2106,14 @@ def test_prune_tasks_enforces_max_tasks_cap(tmp_path: Path) -> None:
 
 
 def test_wait_pr_ci_readonly_detection_and_script_behavior(tmp_path: Path) -> None:
-    # 1. Auto-readonly detection covers wait_pr_ci.sh directly and via bash/sh
-    assert mcp_server.is_readonly_shell_command("~/.agy-bus/scripts/wait_pr_ci.sh 580") is True
-    assert mcp_server.is_readonly_shell_command("bash ~/.agy-bus/scripts/wait_pr_ci.sh 580 --interval 10") is True
+    # 1. Auto-readonly detection covers installed wait_pr_ci.sh directly and via bash/sh
+    script_path = Path(__file__).resolve().parents[1] / "scripts" / "wait_pr_ci.sh"
+    assert script_path.is_file()
+    assert mcp_server.is_readonly_shell_command(f"{script_path} 580") is True
+    assert mcp_server.is_readonly_shell_command(f"bash {script_path} 580 --interval 10") is True
     assert mcp_server.is_readonly_shell_command("bash /tmp/other.sh 580") is False
 
     # 2. Functional test of scripts/wait_pr_ci.sh with a mock `gh` CLI
-    script_path = Path(__file__).resolve().parents[1] / "scripts" / "wait_pr_ci.sh"
-    assert script_path.is_file()
 
     bin_dir = tmp_path / "bin"
     bin_dir.mkdir()

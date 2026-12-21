@@ -115,7 +115,7 @@ Open **Gemini Desktop App → Task Mode → Connected Apps → Local MCP**, past
 
 | Type | Name | Description |
 | :--- | :--- | :--- |
-| Tool | `run_host_command(command, cwd, timeout_seconds=120, wait_seconds=12, read_only=False)` | Runs a deterministic shell command directly on the host Worker (`0` `agy` tokens, 1–5s; auto-detects safe read-only commands such as `git status/log/diff`, `gh pr checks`, `ls`, `cat`, `rg` to bypass same-`cwd` serialization) |
+| Tool | `run_host_command(command, cwd, timeout_seconds=120, wait_seconds=12, read_only=False)` | Runs a deterministic shell command directly on the host Worker (`0` `agy` tokens, 1–5s; bypasses project-level serialization **only** for commands verified by the conservative read-only allowlist; unverified `read_only=True` requests are downgraded to serialized execution with `read_only_downgraded=True`) |
 | Tool | `enqueue_task(...)` | Slim 8+1 parameter interface (`prompt`, `cwd`, `mode`, `model`, `conversation_id`, `timeout_seconds`, `skip_permissions`, `use_sandbox`, plus `extra_args` escape hatch) for dispatching AI coding tasks to the background `agy` Worker |
 | Tool | `get_task_status(task_id, include_log_tail=False, tail_lines=40, wait_seconds=0)` | Async non-blocking wait (`0..30s`); returns `status`, `elapsed_seconds`, `exit_code`, `summary`, `git_diff_stat`, `token_usage`, `denied_actions`, `conversation_id`, and live `log_tail` |
 | Tool | `list_tasks(limit=10, status="")` | Lists recent tasks (`1..200`) with elapsed duration and truncated prompt previews |
@@ -172,6 +172,13 @@ agy-bus mcp                 # Run the stdio MCP server directly
 | `AGY_ALLOW_SKIP_PERMISSIONS` | `1` | Allows tasks to pass `skip_permissions=True` (`1` by default; set `0` to block) |
 | `AGY_ALLOW_HOST_COMMANDS` | `1` | Allows `run_host_command` direct shell execution on the Worker (`1` by default; set `0` to block) |
 | `AGY_CAPABILITIES_INTERVAL` | `600` | Refresh interval (seconds) for probing `agy --version`, `models`, `agents`, and `usage` |
+| `AGY_GOPATH` / `AGY_GOMODCACHE` / `AGY_GOCACHE` / `AGY_TMPDIR` | Per-project `.temp/` or `<bus_dir>/cache/<project_id>/` | Managed per-project Go caches & `TMPDIR`/`GOTMPDIR` injected into tasks so builds never write to `~/go` |
+| `AGY_DEFAULT_WRITE_POLICY` | `host` | Optional OS-level write isolation default (`readonly`, `workspace`, or `host`). Defaults to `host` because macOS `/usr/bin/sandbox-exec` is a deprecated Seatbelt API; opt in to `workspace` or `readonly` when desired |
+| `AGY_ALLOW_HOST_POLICY` | `1` when default is `host`, else `0` | Controls whether tasks may run under unrestricted `host` write policy (fail-closed when `0`) |
+| `AGY_ALLOWED_PROJECT_ROOTS` / `AGY_HOST_ALLOWED_ROOTS` | Empty (unrestricted) | Colon-separated canonical root directories authorized by the Worker for task execution / `host` write policy |
+| `AGY_SANDBOX_EXEC_BIN` | `/usr/bin/sandbox-exec` | Override path to macOS Seatbelt binary (fails closed with `exit_code=-5` if unavailable under restricted policy) |
+
+> **Security & Permission Boundary:** Gemini Desktop's Connected Folders restricts only `agy-bus-mcp` (which touches `.agy_bus/`). The background Worker runs as your local macOS user account (`enqueue_task` and `run_host_command` declare `destructiveHint=True, openWorldHint=True`). Worker hardening enforces per-project mutexes, a single-worker `worker.lock`, bounded shell stream memory, managed Go/temp caches, strict `<bus_dir>/logs/<task_id>.log` path confinement, and opt-in macOS `sandbox-exec` write isolation (`readonly` / `workspace` / `host`, fail-closed; default `host` because `sandbox-exec` is deprecated).
 
 ## Troubleshooting
 
