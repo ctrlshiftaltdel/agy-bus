@@ -426,7 +426,12 @@ def _check_managed_path(
     return str(target)
 
 
-def _resolve_trusted_project_cache_root(bus_dir: Path, project_root: Path) -> tuple[Path, Path]:
+def _resolve_trusted_project_cache_root(
+    bus_dir: Path,
+    project_root: Path,
+    *,
+    create: bool = False,
+) -> tuple[Path, Path]:
     """Verify `<bus_dir>/cache` and `<bus_dir>/cache/<project_id>` stay strictly inside trusted bus_dir."""
     bus_real = Path(os.path.realpath(str(bus_dir)))
     cache_base = bus_real / "cache"
@@ -436,6 +441,13 @@ def _resolve_trusted_project_cache_root(bus_dir: Path, project_root: Path) -> tu
         raise ManagedEnvError(f"Bus cache root exists and is not a directory: {cache_base}")
     if not _is_path_within(cache_base, bus_real):
         raise ManagedEnvError(f"Bus cache root escapes trusted bus_dir: {cache_base}")
+    if create:
+        try:
+            cache_base.mkdir(exist_ok=True)
+        except OSError as exc:
+            raise ManagedEnvError(f"Cannot create bus cache root {cache_base}: {exc}") from exc
+        if cache_base.is_symlink() or not cache_base.is_dir() or not _is_path_within(cache_base, bus_real):
+            raise ManagedEnvError(f"Bus cache root failed post-create verification: {cache_base}")
 
     proj_cache = cache_base / project_cache_id(project_root)
     if proj_cache.is_symlink():
@@ -444,6 +456,18 @@ def _resolve_trusted_project_cache_root(bus_dir: Path, project_root: Path) -> tu
         raise ManagedEnvError(f"Project cache root exists and is not a directory: {proj_cache}")
     if not _is_path_within(proj_cache, cache_base) or not _is_path_within(proj_cache, bus_real):
         raise ManagedEnvError(f"Project cache root escapes trusted bus_dir: {proj_cache}")
+    if create:
+        try:
+            proj_cache.mkdir(exist_ok=True)
+        except OSError as exc:
+            raise ManagedEnvError(f"Cannot create project cache root {proj_cache}: {exc}") from exc
+        if (
+            proj_cache.is_symlink()
+            or not proj_cache.is_dir()
+            or not _is_path_within(proj_cache, cache_base)
+            or not _is_path_within(proj_cache, bus_real)
+        ):
+            raise ManagedEnvError(f"Project cache root failed post-create verification: {proj_cache}")
     return bus_real, proj_cache
 
 
@@ -476,7 +500,7 @@ def build_task_env(
         return env, notices
 
     project_root = Path(db.resolve_project_root(cwd, configured_root=configured_root))
-    bus_real, cache_root = _resolve_trusted_project_cache_root(config.bus_dir, project_root)
+    _bus_real, cache_root = _resolve_trusted_project_cache_root(config.bus_dir, project_root)
 
     temp_root = project_root / ".temp"
     if temp_root.is_symlink() and not _is_path_within(temp_root, project_root):
@@ -494,7 +518,7 @@ def build_task_env(
     elif proj_gopath.exists() or proj_gopath.is_symlink():
         final_gopath = _check_managed_path(proj_gopath, project_root, "GOPATH", must_exist=False)
     else:
-        final_gopath = _check_managed_path(cache_root / "go" / "path", bus_real, "GOPATH", must_exist=False)
+        final_gopath = _check_managed_path(cache_root / "go" / "path", cache_root, "GOPATH", must_exist=False)
 
     if config.gomodcache:
         explicit_modcache = Path(os.path.expanduser(config.gomodcache))
@@ -507,7 +531,7 @@ def build_task_env(
             raise ManagedEnvError("Cannot derive GOMODCACHE from empty GOPATH")
         derived_mod = Path(first_gopath) / "pkg" / "mod"
         mod_root = project_root if _is_path_within(Path(first_gopath), project_root) else (
-            bus_real if _is_path_within(Path(first_gopath), cache_root) else None
+            cache_root if _is_path_within(Path(first_gopath), cache_root) else None
         )
         final_gomodcache = _check_managed_path(derived_mod, mod_root, "GOMODCACHE", must_exist=False)
 
@@ -519,7 +543,7 @@ def build_task_env(
     elif proj_gocache.exists() or proj_gocache.is_symlink():
         final_gocache = _check_managed_path(proj_gocache, project_root, "GOCACHE", must_exist=False)
     else:
-        final_gocache = _check_managed_path(cache_root / "go" / "build", bus_real, "GOCACHE", must_exist=False)
+        final_gocache = _check_managed_path(cache_root / "go" / "build", cache_root, "GOCACHE", must_exist=False)
 
     if override_tmpdir is not None:
         final_tmpdir = str(override_tmpdir)
@@ -531,7 +555,7 @@ def build_task_env(
     elif proj_tmp.exists() or proj_tmp.is_symlink():
         final_tmpdir = _check_managed_path(proj_tmp, project_root, "TMPDIR", must_exist=True)
     else:
-        final_tmpdir = _check_managed_path(cache_root / "tmp", bus_real, "TMPDIR", must_exist=True)
+        final_tmpdir = _check_managed_path(cache_root / "tmp", cache_root, "TMPDIR", must_exist=True)
 
     env["GOPATH"] = final_gopath
     env["GOMODCACHE"] = final_gomodcache
@@ -1555,6 +1579,7 @@ class AgyBusWorker:
                         _bus_real, cache_root = _resolve_trusted_project_cache_root(
                             self.config.bus_dir,
                             Path(project_root),
+                            create=True,
                         )
                         writable_cache_dirs = (cache_root,)
                     task_tmp_dir, task_tmp_identity = isolation.create_private_task_tmp(

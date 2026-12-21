@@ -180,6 +180,8 @@ agy-bus mcp                 # Run the stdio MCP server directly
 | `AGY_SANDBOX_EXEC_BIN` | `/usr/bin/sandbox-exec` | Override path to macOS Seatbelt binary (fails closed with `exit_code=-5` if unavailable under restricted policy) |
 
 > **Security & Permission Boundary:** Gemini Desktop's Connected Folders restricts only `agy-bus-mcp` (which touches `.agy_bus/`). The background Worker runs as your local macOS user account (`enqueue_task` and `run_host_command` declare `destructiveHint=True, openWorldHint=True`). Worker hardening enforces per-project mutexes, a single-worker `worker.lock`, bounded shell stream memory, managed Go/temp caches, strict `<bus_dir>/logs/<task_id>.log` path confinement, and opt-in macOS `sandbox-exec` write isolation (`readonly` / `workspace` / `host`, fail-closed; default `host` because `sandbox-exec` is deprecated).
+>
+> **Upgrade & Rollback Note:** Tasks submitted with an explicit `write_policy` of `readonly` or `workspace` are queued with status `pending_isolated` so older Workers without isolation support cannot claim them. Tasks submitted with `write_policy` omitted remain standard `pending` and inherit the executing Worker's default policy; before rolling back to an older Worker version without isolation support, drain or cancel any pending tasks that rely on Worker-default isolation.
 
 ## Troubleshooting
 

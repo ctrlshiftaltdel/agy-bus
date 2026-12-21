@@ -180,6 +180,8 @@ agy-bus mcp                 # 直接运行 stdio MCP Server
 | `AGY_SANDBOX_EXEC_BIN` | `/usr/bin/sandbox-exec` | macOS Seatbelt 隔离后端路径（受限策略下不可用则 fail-closed 返回 `exit_code=-5`） |
 
 > **安全与权限边界说明：** Gemini Desktop 的 Connected Folders 仅约束 `agy-bus-mcp` 进程（仅读写 `.agy_bus/`），后台 Worker 运行在宿主机当前用户权限下（`enqueue_task` 与 `run_host_command` 均声明 `destructiveHint=True, openWorldHint=True`）。第一阶段加固已落地项目级互斥锁、单 Worker 排他锁（`worker.lock`）、shell 有界流式内存缓冲、受管 Go/临时目录及 `<bus_dir>/logs/<task_id>.log` 路径收口；第二阶段新增基于 macOS `sandbox-exec` 的可选项目级写入隔离（`readonly` / `workspace` / `host`，fail-closed，控制区始终受保护），因依赖已弃用接口故默认保持 `host` 不强制开启。
+>
+> **升级与回退边界说明：** 显式指定 `write_policy="readonly"` 或 `"workspace"` 的任务会以 `pending_isolated` 状态入队，不支持隔离的旧版 Worker 不会认领。未显式指定 `write_policy` 的任务仍保持标准 `pending` 状态并继承实际执行 Worker 的默认策略；如需回退到不支持写入隔离的旧版 Worker，请先排空或取消依赖默认隔离策略的待执行任务。
 
 ## 常见问题排查
 

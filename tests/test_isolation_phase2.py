@@ -955,3 +955,127 @@ def test_r2_p1_4_cleanup_private_task_tmp_reports_real_result_and_warns_on_failu
     monkeypatch.undo()
     assert isolation.cleanup_private_task_tmp(bus_dir, tid, ident) is True
     assert not tmp_dir.exists()
+
+
+def test_r3_p1_1_fresh_bus_workspace_initializes_project_cache_root_safely(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(isolation.sys, "platform", "darwin")
+    repo = _make_git_repo(tmp_path / "fresh_repo")
+    proj_cid = worker.project_cache_id(str(repo))
+
+    # 1. Failed backend check on brand-new bus must NOT create <bus_dir>/cache
+    bus_fail = tmp_path / "bus_fresh_fail"
+    cfg_fail = worker.WorkerConfig(
+        bus_dir=bus_fail,
+        notify=False,
+        isolation=isolation.IsolationConfig(
+            default_policy="workspace",
+            max_policy="workspace",
+            allow_host_policy=False,
+            allowed_project_roots=(str(repo),),
+            sandbox_exec_bin=str(tmp_path / "missing-sandbox-exec"),
+        ),
+    )
+    t_fail = db.enqueue_task(prompt="echo hi", cwd=str(repo), kind="shell", write_policy="workspace", bus_dir=bus_fail)
+    c_fail = db.claim_next_task(bus_dir=bus_fail)
+    assert c_fail is not None
+    worker.AgyBusWorker(cfg_fail).execute_task(c_fail)
+    r_fail = db.get_task(t_fail["task_id"], bus_dir=bus_fail)
+    assert r_fail is not None and r_fail["status"] == "failed" and r_fail["exit_code"] == -5
+    assert not (bus_fail / "cache").exists()
+
+    # 2. Brand-new bus whose very first task is workspace: pre-creates <bus_dir>/cache/<project_id>
+    #    after backend readiness check, keeps SBPL scoped to <project_id> only, and never touches HOME/go
+    bus_ok = tmp_path / "bus_fresh_ok"
+    fake_home = tmp_path / "fake_home"
+    fake_home.mkdir()
+    monkeypatch.setenv("HOME", str(fake_home))
+
+    captured_sbpl = tmp_path / "captured_sbpl.txt"
+    fake_sb = tmp_path / "fake_sb_capture"
+    fake_sb.write_text(
+        "#!/bin/sh\n"
+        f"printf '%s' \"$2\" > '{captured_sbpl}'\n"
+        "shift 2\n"
+        "exec \"$@\"\n",
+        encoding="utf-8",
+    )
+    fake_sb.chmod(0o755)
+
+    cfg_ok = worker.WorkerConfig(
+        bus_dir=bus_ok,
+        notify=False,
+        isolation=isolation.IsolationConfig(
+            default_policy="workspace",
+            max_policy="workspace",
+            allow_host_policy=False,
+            allowed_project_roots=(str(repo),),
+            sandbox_exec_bin=str(fake_sb),
+        ),
+    )
+    t_ok = db.enqueue_task(
+        prompt=(
+            'mkdir -p "$GOPATH/bin" "$GOMODCACHE/cache" "$GOCACHE/obj" '
+            '&& echo ok > "$GOMODCACHE/cache/probe.txt" '
+            '&& echo ok > "$GOCACHE/obj/probe.txt"'
+        ),
+        cwd=str(repo),
+        kind="shell",
+        write_policy="workspace",
+        bus_dir=bus_ok,
+    )
+    assert not (bus_ok / "cache").exists()
+    c_ok = db.claim_next_task(bus_dir=bus_ok)
+    assert c_ok is not None
+    worker.AgyBusWorker(cfg_ok).execute_task(c_ok)
+
+    r_ok = db.get_task(t_ok["task_id"], bus_dir=bus_ok)
+    assert r_ok is not None and r_ok["status"] == "done"
+    assert r_ok["effective_write_policy"] == "workspace"
+    expected_cache = bus_ok.resolve() / "cache" / proj_cid
+    assert (expected_cache / "go" / "path" / "pkg" / "mod" / "cache" / "probe.txt").read_text(encoding="utf-8").strip() == "ok"
+    assert (expected_cache / "go" / "build" / "obj" / "probe.txt").read_text(encoding="utf-8").strip() == "ok"
+    assert not (fake_home / "go").exists()
+
+    sbpl_text = captured_sbpl.read_text(encoding="utf-8")
+    assert f'(allow file-write* (subpath "{os.path.realpath(str(expected_cache))}"))' in sbpl_text
+    assert f'(allow file-write* (subpath "{os.path.realpath(str(bus_ok / "cache"))}"))' not in sbpl_text
+
+
+def test_r3_p1_2_cross_project_cache_symlink_within_same_bus_rejected(tmp_path: Path) -> None:
+    bus_dir = tmp_path / "bus_cross_proj"
+    repo_a = _make_git_repo(tmp_path / "repo_a")
+    repo_b = _make_git_repo(tmp_path / "repo_b")
+
+    cid_a = worker.project_cache_id(str(repo_a))
+    cid_b = worker.project_cache_id(str(repo_b))
+    assert cid_a != cid_b
+
+    cache_a = bus_dir / "cache" / cid_a
+    cache_b = bus_dir / "cache" / cid_b
+    cache_a.mkdir(parents=True)
+    (cache_b / "go").mkdir(parents=True)
+    (cache_b / "tmp").mkdir(parents=True)
+    sentinel_go = cache_b / "go" / "sentinel.txt"
+    sentinel_tmp = cache_b / "tmp" / "sentinel.txt"
+    sentinel_go.write_text("KEEP_B_GO", encoding="utf-8")
+    sentinel_tmp.write_text("KEEP_B_TMP", encoding="utf-8")
+
+    cfg = worker.WorkerConfig(bus_dir=bus_dir, notify=False)
+
+    # 1. cache/<repo_a>/go -> cache/<repo_b>/go must be rejected
+    (cache_a / "go").symlink_to(cache_b / "go")
+    with pytest.raises(worker.ManagedEnvError, match="outside managed root"):
+        worker.build_task_env(str(repo_a), cfg)
+    assert list((cache_b / "go").iterdir()) == [sentinel_go]
+    assert sentinel_go.read_text(encoding="utf-8") == "KEEP_B_GO"
+
+    # 2. cache/<repo_a>/tmp -> cache/<repo_b>/tmp must be rejected before mkdir/probe
+    (cache_a / "go").unlink()
+    (cache_a / "tmp").symlink_to(cache_b / "tmp")
+    with pytest.raises(worker.ManagedEnvError, match="outside managed root"):
+        worker.build_task_env(str(repo_a), cfg)
+    assert list((cache_b / "tmp").iterdir()) == [sentinel_tmp]
+    assert sentinel_tmp.read_text(encoding="utf-8") == "KEEP_B_TMP"

@@ -464,6 +464,71 @@ def main() -> int:
             "status": r_la["status"] if r_la else None,
         }
 
+        # 10. Brand-new unwarmed bus whose very first task runs in workspace policy:
+        #     verifies GOPATH/GOMODCACHE/GOCACHE initialize cleanly inside <bus_dir>/cache/<project_id>,
+        #     fake HOME/go is never created, and sibling <bus_dir>/cache writes remain denied with EPERM.
+        bus_fresh = root / "bus_fresh_ws"
+        fresh_home = root / "fresh_home"
+        fresh_home.mkdir()
+        db.init_db(bus_fresh)
+        fresh_cid = worker.project_cache_id(str(repo_a))
+        t_fresh = db.enqueue_task(
+            prompt=(
+                'mkdir -p "$GOPATH/bin" "$GOMODCACHE/cache" "$GOCACHE/obj" '
+                '&& echo ok > "$GOMODCACHE/cache/probe.txt" '
+                '&& echo ok > "$GOCACHE/obj/probe.txt"'
+            ),
+            cwd=str(repo_a),
+            kind="shell",
+            write_policy="workspace",
+            bus_dir=bus_fresh,
+        )
+        fresh_proc = subprocess.run(
+            [
+                "/usr/bin/env",
+                "-i",
+                "PATH=/usr/bin:/bin:/usr/sbin:/sbin",
+                f"HOME={fresh_home}",
+                f"AGY_BUS_DIR={bus_fresh}",
+                "AGY_NOTIFY=0",
+                "AGY_DEFAULT_WRITE_POLICY=workspace",
+                "AGY_MAX_WRITE_POLICY=workspace",
+                "AGY_ALLOW_HOST_POLICY=0",
+                f"AGY_ALLOWED_PROJECT_ROOTS={projects_root}",
+                sys.executable,
+                str(la_runner),
+            ],
+            capture_output=True,
+            text=True,
+            timeout=15,
+        )
+        r_fresh = db.get_task(t_fresh["task_id"], bus_dir=bus_fresh)
+        r_fresh_parent_deny = _run_single_task(
+            bus_dir=bus_fresh,
+            iso_cfg=ws_cfg,
+            cwd=repo_a,
+            prompt=f"'{sys.executable}' '{probe_script}' '{bus_fresh / 'cache' / 'sibling_escape.txt'}' 'PWN'",
+            write_policy="workspace",
+        )
+        parent_denied, parent_launch_fail = _probe_denied_cleanly(r_fresh_parent_deny)
+        expected_fresh_cache = bus_fresh / "cache" / fresh_cid
+        results["fresh_bus_workspace_cache_init"] = {
+            "passed": (
+                fresh_proc.returncode == 0
+                and r_fresh is not None
+                and r_fresh["status"] == "done"
+                and r_fresh["effective_write_policy"] == "workspace"
+                and (expected_fresh_cache / "go" / "path" / "pkg" / "mod" / "cache" / "probe.txt").is_file()
+                and (expected_fresh_cache / "go" / "build" / "obj" / "probe.txt").is_file()
+                and not (fresh_home / "go").exists()
+                and parent_denied
+                and not (bus_fresh / "cache" / "sibling_escape.txt").exists()
+            ),
+            "backend_launch_failed": parent_launch_fail,
+            "status": r_fresh["status"] if r_fresh else None,
+            "parent_cache_write_rc": r_fresh_parent_deny["exit_code"],
+        }
+
         all_passed = all(v["passed"] for v in results.values())
         print(json.dumps({"platform": sys.platform, "all_passed": all_passed, "checks": results}, indent=2))
         return 0 if all_passed else 1
