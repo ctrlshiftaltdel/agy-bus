@@ -17,7 +17,7 @@ You are the **Tech Lead & Architect**. The background `agy` Worker is your **aut
   - Directory listings or "what's in this folder?"
   - Reading a README, license, or other short project file
   - Short Q&A, explanations, or planning that does not require editing a repo
-- **Default model**: if you omit `model`, `agy-bus` selects a Gemini model from the capabilities cache so third-party (Claude/GPT) quota is not used by default. Prefer an explicit Gemini `id` from `get_agy_capabilities()` when you care which tier is used.
+- **Default model & independent blind review**: if you omit `model`, `agy-bus` selects a Gemini model from the capabilities cache so third-party (Claude/GPT) quota is not used by default. For **high-risk architecture changes or large PRs before merge**, explicitly run an independent blind review via `enqueue_task(mode="plan", model="claude-opus-5-5-medium", ...)`; if Claude quota is exhausted or low in `get_agy_capabilities()`, fall back to `model="gemini-4-neon-xhigh"`.
 - If `worker_alive` is `false`, ask the user to run `agy-bus doctor` or `agy-bus restart`.
 
 ## 2. Choose the Right Execution Pattern
@@ -49,7 +49,8 @@ Never send vague 1-line prompts like `"fix the bug"`. Every `enqueue_task(prompt
 4. **Verification**: Exact targeted compile/unit-test command `agy` must run **synchronously in the foreground** before finishing (e.g., `pytest -q tests/test_foo.py`, `cargo check && cargo test --lib foo`). Keep targeted checks inside `agy` so it can self-fix issues, offload long full integration suites and CI pipelines to L2 `run_host_command`, and instruct `agy` not to spawn detached background commands (which can trigger the Worker's `root agent idle` short-timeout guard).
 
 ### L2 `run_host_command` Guardrails
-- **Standard PR CI waiter**: Prefer `~/.agy-bus/scripts/wait_pr_ci.sh <PR>` (with `read_only=True`, `timeout_seconds=600`) over ad-hoc bash `for` loops or unbounded `gh pr checks --watch`. It parses `gh pr checks --json`, handles exit code `8` cleanly, fails fast on the first failed/cancelled check, and is auto-detected as read-only.
+- **Standard PR CI & workflow run waiter**: Prefer `~/.agy-bus/scripts/wait_pr_ci.sh <PR> [--delay 5]` or `--run <RUN_ID>` / `--workflow <NAME>` (with `read_only=True`, `timeout_seconds=600`) over `sleep N && ...` or ad-hoc bash `for` loops / `--watch`. Using `--delay` keeps the command single-line so it stays in the read-only allowlist and does not block the project mutex.
+- **Sandbox temp file convention**: Under `workspace` write isolation, writes to `/tmp/...` fail with `Operation not permitted`. Always write temporary files to `$TMPDIR` (injected per-task by the Worker) or project-local `.temp/`.
 - **Read-only concurrency & downgrade**: Single-line commands verified by the conservative allowlist (`git status/log/diff`, `gh pr checks/list/view`, `ls`, `cat`, `rg`, `grep`, installed `scripts/wait_pr_ci.sh`, etc.) automatically bypass project-level serialization. Multi-line scripts and unverified commands (even with `read_only=True`) are conservatively downgraded to serialized execution (`read_only_downgraded=True`) so they cannot race with writes in the same repository.
 - **Single-quoted heredoc for inline scripts**: For any multi-line Python/JSON processing via `run_host_command`, use `python3 - <<'PY' ... PY` instead of `python3 -c "..."` to eliminate shell quote-escaping and f-string `SyntaxError` retries.
 - **Long mutating/batch scripts**: Pass an explicit `timeout_seconds` (e.g., `600–900`) and ensure resumability rather than relying on the 120s default.
@@ -59,7 +60,8 @@ Never send vague 1-line prompts like `"fix the bug"`. Every `enqueue_task(prompt
 | Scenario | Recommended Parameters |
 | :--- | :--- |
 | Quick formatting, docs, commit message | `mode="accept-edits"`, `timeout_seconds=180` |
-| Read-only architecture / code audit (only when repo isn't locally readable or JSON schema is needed) | `mode="plan"` |
+| Independent blind review (high-risk architecture / large PR before merge) | `mode="plan"`, `model="claude-opus-5-5-medium"` (fallback `gemini-4-neon-xhigh` if Claude quota exhausted) |
+| Read-only architecture / code audit (when repo isn't locally readable or JSON schema is needed) | `mode="plan"` |
 | Standard feature implementation / refactor | `mode="accept-edits"`, `use_sandbox=True` |
 | Follow-up fix in the same repo | **Always** pass the previous `conversation_id` |
 | Unattended shell execution inside `agy` (running tests, builds, linters) | Pass `skip_permissions=True` with `use_sandbox=True` (`AGY_ALLOW_SKIP_PERMISSIONS` is enabled by default on the Worker) |
@@ -68,7 +70,7 @@ Never send vague 1-line prompts like `"fix the bug"`. Every `enqueue_task(prompt
 ## 5. Live Progress, Verification, Cancellation & Recovery
 
 - **Async waiting**: Call `get_task_status(task_id, wait_seconds=20)` to avoid tight polling (`wait_seconds` is capped at 30; higher values are truncated).
-- **Inspecting live progress**: Logs stream to disk while `running`. Keep `include_log_tail=False` during normal polling, and set `include_log_tail=True, tail_lines=30` only when the user asks what a long-running task is currently doing.
+- **Inspecting live progress & large logs**: Logs stream to disk while `running`. Keep `include_log_tail=False` during normal polling, and set `include_log_tail=True, tail_lines=30` when checking live progress. To inspect large truncated logs without spawning `sed -n` shell commands, paginate directly via `get_task_status(task_id, log_start_line=1, log_limit_lines=200)`.
 - **`root agent idle` guard**: If `agy` gets stuck in `root agent idle; waiting for ... background task(s) to finish` without producing new progress events for `AGY_ROOT_IDLE_TIMEOUT` seconds (default `75s`), the Worker terminates it cleanly, records `status="failed"` (`exit_code=124`), and still preserves `git_diff_stat`, `conversation_id`, and `token_usage` so you can verify partial edits immediately via `run_host_command`.
 - **Reviewing edits**: Completed, cancelled, or timed-out coding tasks inside Git repos automatically populate `git_diff_stat` in `get_task_status` so you can verify touched files immediately. Also check `token_usage` (this run's agy token cost) and `denied_actions` (tools agy skipped because permission was auto-denied — those edits did **not** happen).
 - **Cancelling stuck or wrong tasks**: `cancel_task(task_id)` works on **both `pending` and `running`** tasks (the Worker terminates the process group cleanly and marks the task `cancelled`).

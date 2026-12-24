@@ -1,5 +1,14 @@
 # agy-bus 演进与观察计划
 
+## 已落地优化（2026-12-24）
+
+基于 2026-12-16 ~ 2026-12-24 全周期（1,378 条任务）及 12-22 启用默认 `workspace` 写入隔离后 170 条任务（成功率 91.8%、零 ERROR、P50 排队 148ms）的复盘，落地以下 4 项改进：
+
+1. **CI 轮询脚本增强（`scripts/wait_pr_ci.sh`）**：新增 `--delay <SEC>`（内置初始等待，避免 `sleep 5 && wait_pr_ci.sh` 破坏单行只读白名单导致 300s+ 队头阻塞）、`--run <RUN_ID>`（支持多 run 并发监控与单 job 失败早退）、`--workflow <NAME>`（自动解析最新 run）及 `--repo/-R <OWNER/REPO>`，非法/冲突参数均在调用 `gh` 前以退出码 2 快速失败。
+2. **沙箱临时文件约定（`mcp_server.py`、`SKILL.md`）**：明确在 `workspace` 写入隔离下优先写入 Worker 注入的 `$TMPDIR` 或项目内 `.temp/`，避免硬编码 `/tmp/...` 触发 `Operation not permitted`。
+3. **大日志按行分页读取（`mcp_server.py` `get_task_status`）**：新增 `log_start_line`（1-indexed）与 `log_limit_lines`（默认 200、上限 500、单次上限 32k 字符），沿用 A5 `dir_fd + O_NOFOLLOW` 安全读取并返回 `log_slice` + `log_slice_meta`（`start_line`/`end_line`/`returned_lines`/`total_lines`/`has_more`），减少截断后反复 `sed -n` 的 shell 往返。
+4. **独立盲审显式触发规则（`mcp_server.py`、`SKILL.md`）**：保留日常 `Gemini-first` 省配额路径的同时，明确在高风险架构改动或大 PR 合并前显式调用 `enqueue_task(mode="plan", model="claude-opus-5-5-medium")` 做独立盲审；若 Claude 额度不足/用尽，自动回退至 `model="gemini-4-neon-xhigh"`。
+
 ## 已落地加固（2026-12-21 · 第一阶段 A1–A6）
 
 按照 `docs/WORKER-HARDENING.zh-CN.md` 第一阶段要求，完成 6 项核心加固并通过隔离环境回归验收：

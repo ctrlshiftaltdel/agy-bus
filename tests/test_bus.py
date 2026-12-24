@@ -2409,3 +2409,192 @@ def test_finished_task_log_level_and_prune_triggers(
     assert worker._tasks_since_prune == 0
 
 
+def test_wait_pr_ci_delay_workflow_and_run_modes(tmp_path: Path) -> None:
+    script_path = Path(__file__).resolve().parents[1] / "scripts" / "wait_pr_ci.sh"
+    assert db.is_readonly_shell_command(f"{script_path} 155 --delay 5") is True
+    assert db.is_readonly_shell_command(f"{script_path} --run 50635387684 --delay 3") is True
+    assert db.is_readonly_shell_command(f"{script_path} --workflow release.yml --repo owner/repo") is True
+
+    # Invalid / conflicting args must exit 2 without invoking gh
+    fake_bin = tmp_path / "bin"
+    fake_bin.mkdir()
+    gh_called = tmp_path / "gh_called"
+    mock_gh = fake_bin / "gh"
+    mock_gh.write_text(
+        f"""#!/usr/bin/env bash
+touch "{gh_called}"
+echo "unexpected gh call" >&2
+exit 99
+""",
+        encoding="utf-8",
+    )
+    mock_gh.chmod(0o755)
+    env = os.environ.copy()
+    env["PATH"] = f"{fake_bin}:{env.get('PATH', '')}"
+
+    for bad_args in (
+        ["--delay"],
+        ["--delay", "-1"],
+        ["--delay", "abc"],
+        ["--run"],
+        ["--run", "0"],
+        ["--workflow"],
+        ["--repo"],
+        ["155", "--run", "1001"],
+        ["--run", "1001", "--workflow", "ci.yml"],
+    ):
+        res = subprocess.run(
+            ["/bin/bash", str(script_path), *bad_args],
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=10,
+        )
+        assert res.returncode == 2, f"bad_args={bad_args} got rc={res.returncode} stderr={res.stderr}"
+    assert not gh_called.exists()
+
+    # Functional test for --run (pending -> pass), --run (job fail-fast), and --workflow + --repo
+    state_file = tmp_path / "run_state"
+    mock_gh.write_text(
+        f"""#!/usr/bin/env bash
+count=0
+if [[ -f "{state_file}" ]]; then
+  count=$(cat "{state_file}")
+fi
+count=$((count + 1))
+echo "$count" > "{state_file}"
+
+if [[ "$1" == "run" && "$2" == "list" ]]; then
+  echo '[{{"databaseId": 7777, "status": "in_progress", "conclusion": "", "name": "Release", "url": "https://example/run/7777"}}]'
+  exit 0
+fi
+
+if [[ "$1" == "run" && "$2" == "view" ]]; then
+  rid="$3"
+  if [[ "$rid" == "8888" ]]; then
+    echo '{{"status": "in_progress", "conclusion": "", "name": "CI", "url": "https://example/run/8888", "jobs": [{{"name": "test", "status": "completed", "conclusion": "failure", "url": "https://example/job/1"}}]}}'
+    exit 0
+  fi
+  if [[ "$count" -le 2 ]]; then
+    echo '{{"status": "in_progress", "conclusion": "", "name": "Release", "url": "https://example/run/7777", "jobs": [{{"name": "build", "status": "in_progress", "conclusion": ""}}]}}'
+    exit 0
+  fi
+  echo '{{"status": "completed", "conclusion": "success", "name": "Release", "url": "https://example/run/7777", "jobs": [{{"name": "build", "status": "completed", "conclusion": "success"}}]}}'
+  exit 0
+fi
+exit 1
+""",
+        encoding="utf-8",
+    )
+    mock_gh.chmod(0o755)
+
+    # 1. --workflow resolves run 7777, polls pending then pass
+    res_wf = subprocess.run(
+        [
+            "/bin/bash",
+            str(script_path),
+            "--workflow",
+            "release.yml",
+            "--repo",
+            "owner/repo",
+            "--delay",
+            "0",
+            "--interval",
+            "0",
+            "--max-polls",
+            "5",
+        ],
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=15,
+    )
+    assert res_wf.returncode == 0, res_wf.stdout + res_wf.stderr
+    assert "Resolved workflow 'release.yml' -> run 7777" in res_wf.stdout
+    assert "PASS: Release (success)" in res_wf.stdout
+
+    # 2. --run 8888 fails fast when a job fails even while run is still in_progress
+    res_fail = subprocess.run(
+        [
+            "/bin/bash",
+            str(script_path),
+            "--run",
+            "8888",
+            "--interval",
+            "0",
+            "--max-polls",
+            "5",
+        ],
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=15,
+    )
+    assert res_fail.returncode == 1
+    assert "FAILED run 8888: test (failure)" in res_fail.stdout
+
+
+def test_get_task_status_log_slice_pagination_and_security(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    bus_dir = tmp_path / "bus_slice"
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    monkeypatch.setenv("AGY_BUS_DIR", str(bus_dir))
+    db.init_db(bus_dir)
+
+    t = db.enqueue_task(prompt="echo test", cwd=str(repo), kind="shell", bus_dir=bus_dir)
+    tid = t["task_id"]
+    db.complete_task(tid, "done", 0, "ok", bus_dir=bus_dir)
+
+    log_file = db.get_trusted_task_log_path(tid, bus_dir=bus_dir)
+    log_file.write_text("".join(f"line-{i:02d}\n" for i in range(1, 13)), encoding="utf-8")
+
+    # Page 1: lines 1..5
+    r1 = asyncio.run(mcp_server.get_task_status(tid, log_start_line=1, log_limit_lines=5))
+    assert r1["log_slice"] == "line-01\nline-02\nline-03\nline-04\nline-05\n"
+    assert r1["log_slice_meta"] == {
+        "start_line": 1,
+        "end_line": 5,
+        "returned_lines": 5,
+        "total_lines": 12,
+        "has_more": True,
+    }
+
+    # Page 2: lines 6..12
+    r2 = asyncio.run(mcp_server.get_task_status(tid, log_start_line=6, log_limit_lines=10))
+    assert r2["log_slice"].startswith("line-06\n")
+    assert r2["log_slice"].endswith("line-12\n")
+    assert r2["log_slice_meta"] == {
+        "start_line": 6,
+        "end_line": 12,
+        "returned_lines": 7,
+        "total_lines": 12,
+        "has_more": False,
+    }
+
+    # Past EOF
+    r3 = asyncio.run(mcp_server.get_task_status(tid, log_start_line=99, log_limit_lines=10))
+    assert r3["log_slice"] == ""
+    assert r3["log_slice_meta"]["returned_lines"] == 0
+    assert r3["log_slice_meta"]["has_more"] is False
+
+    # Symlink refusal (A5 invariant)
+    secret = tmp_path / "secret.txt"
+    secret.write_text("TOP_SECRET\n", encoding="utf-8")
+    log_file.unlink()
+    log_file.symlink_to(secret)
+    r_sym = asyncio.run(mcp_server.get_task_status(tid, log_start_line=1, log_limit_lines=5))
+    assert "TOP_SECRET" not in r_sym["log_slice"]
+    assert "refused untrusted log file" in r_sym["log_slice"]
+
+    # Char cap protection
+    log_file.unlink()
+    log_file.write_text(("A" * 1000 + "\n") * 50, encoding="utf-8")
+    r_cap = asyncio.run(mcp_server.get_task_status(tid, log_start_line=1, log_limit_lines=50))
+    assert len(r_cap["log_slice"]) <= mcp_server.LOG_SLICE_MAX_CHARS
+    assert r_cap["log_slice_meta"]["truncated_chars"] is True
+    assert r_cap["log_slice_meta"]["has_more"] is True
+
+
+

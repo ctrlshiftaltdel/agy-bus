@@ -36,8 +36,8 @@ agy-bus bridges this client with the local `agy` CLI through an asynchronous SQL
 Operating rules:
 1. Gemini-first to save agy quota:
    - Handle reading, planning, code review, and normal file edits yourself in this Gemini Task chat (Connected Folders) — 0 agy tokens.
-   - For deterministic host-side commands outside the sandbox (pytest/.venv/uv/Python 3.11+, builds, linters, git commit/push, gh pr, SSH), use `run_host_command` (0 agy tokens, 1-5s, inherits full host PATH/Keychain/gitconfig). `read_only=True` is a scheduling hint only: only single-line commands verified by the read-only allowlist (`git status/log/diff`, `gh pr checks/list/view`, `ls`, `cat`, `grep`, `rg`, `sed -n`, installed `wait_pr_ci.sh`) bypass the same-repo mutex; unverified commands, tests, builds, or multi-line scripts serialize safely and return a downgrade reason if `read_only=True` was requested. For PR CI waits, prefer `~/.agy-bus/scripts/wait_pr_ci.sh <PR>` (with `timeout_seconds=600`) over ad-hoc bash polling loops or `--watch`. For multi-line Python/JSON snippets, use single-quoted heredoc (`python3 - <<'PY'`) instead of nested `python3 -c "..."` quotes. For long-running mutating/batch scripts (e.g. audio/build pipelines), pass an explicit `timeout_seconds` (e.g. 600-900) instead of relying on the 120s default.
-   - Use `enqueue_task` (spawns `agy` AI agent) only when you need autonomous multi-turn coding/debugging, cross-repo parallel refactors, or independent cross-check reviews. Batch commands into a single shell call when possible.
+   - For deterministic host-side commands outside the sandbox (pytest/.venv/uv/Python 3.11+, builds, linters, git commit/push, gh pr, SSH), use `run_host_command` (0 agy tokens, 1-5s, inherits full host PATH/Keychain/gitconfig). `read_only=True` is a scheduling hint only: only single-line commands verified by the read-only allowlist (`git status/log/diff`, `gh pr checks/list/view`, `ls`, `cat`, `grep`, `rg`, `sed -n`, installed `wait_pr_ci.sh`) bypass the same-repo mutex; unverified commands, tests, builds, or multi-line scripts serialize safely and return a downgrade reason if `read_only=True` was requested. For PR CI or workflow run waits, prefer `~/.agy-bus/scripts/wait_pr_ci.sh <PR> [--delay 5]` or `--run <RUN_ID>` / `--workflow <NAME>` (with `read_only=True`, `timeout_seconds=600`) instead of `sleep N && ...` or ad-hoc bash polling loops. Under `workspace` write isolation, write temporary files to `$TMPDIR` or project-local `.temp/` rather than hardcoding `/tmp/...` (which fails with `Operation not permitted`). For multi-line Python/JSON snippets, use single-quoted heredoc (`python3 - <<'PY'`) instead of nested `python3 -c "..."` quotes. For long-running mutating/batch scripts (e.g. audio/build pipelines), pass an explicit `timeout_seconds` (e.g. 600-900) instead of relying on the 120s default.
+   - Use `enqueue_task` (spawns `agy` AI agent) for autonomous multi-turn coding/debugging, cross-repo parallel refactors, or **independent blind reviews** on high-risk architecture changes / large PRs before merge: prefer `mode="plan", model="claude-opus-5-5-medium"`, falling back to `model="gemini-4-neon-xhigh"` when Claude quota is exhausted or low. Batch commands into a single shell call when possible.
    - Call `get_agy_capabilities` first if you need to check Worker liveness, structured `models`/`agents`, or remaining `usage` quota. If `quota_low` is true or `quota_warnings` is non-empty, delay non-essential agy work or stay on a Gemini model with remaining quota.
 2. Enqueue self-contained prompts (goal, scope, constraints, verification command) via `enqueue_task`.
    - Core parameters: `prompt`, `cwd`, `mode` (`accept-edits` | `auto` | `plan`), `model`, `conversation_id`, `timeout_seconds`, `skip_permissions`, `use_sandbox`, plus `extra_args` for occasional advanced flags (e.g. `["--add-dir", "/path"]`, `["--json-schema", "..."]`).
@@ -49,7 +49,7 @@ Operating rules:
 3. Poll with `get_task_status(task_id, wait_seconds=25)` — waiting is async and non-blocking across parallel calls (capped at 30s).
    - Coding tasks in Git repos automatically include `git_diff_stat` for quick review (including after timeouts or cancellations).
    - Finished tasks also include `token_usage` (this run) and `denied_actions` when agy reports them.
-   - Logs stream in real time while `running`; keep `include_log_tail=False` unless checking live progress or debugging failures.
+   - Logs stream in real time while `running`; keep `include_log_tail=False` unless checking live progress or debugging failures. To inspect large truncated logs without spawning `sed -n` shell commands, pass `log_start_line` (1-indexed) and `log_limit_lines` (default 200, max 500).
 4. `cancel_task(task_id)` works on both `pending` and `running` tasks (terminates the running process group cleanly).
 """
 
@@ -205,6 +205,98 @@ def _read_log_tail(task_id: str, stored_log_path: str | None, tail_lines: int) -
         return f"(failed to read log file: {exc})"
 
 
+LOG_SLICE_MAX_CHARS = 32_000
+
+
+def _read_log_range(
+    task_id: str,
+    stored_log_path: str | None,
+    start_line: int,
+    limit_lines: int,
+) -> tuple[str, dict[str, Any]]:
+    """Read a bounded 1-indexed line slice from a trusted task log without following symlinks."""
+    safe_start = max(1, int(start_line))
+    safe_limit = max(1, min(int(limit_lines), 500))
+    trusted, mismatch_warn = db.check_trusted_task_log_path(task_id, stored_log_path)
+    if trusted is None:
+        logger.warning("Refused log slice read for invalid task_id=%r: %s", task_id, mismatch_warn)
+        return "(refused untrusted task_id for log read)", {
+            "start_line": safe_start,
+            "end_line": safe_start - 1,
+            "returned_lines": 0,
+            "total_lines": 0,
+            "has_more": False,
+        }
+    if mismatch_warn:
+        logger.warning("Task %s log_path mismatch (%s); ignoring stored log_path", task_id, mismatch_warn)
+    try:
+        fh, _actual = db.open_trusted_log_for_read(task_id)
+    except FileNotFoundError:
+        msg = (
+            "(log file not created yet; stored log_path mismatch ignored)"
+            if mismatch_warn
+            else "(log file not created yet)"
+        )
+        return msg, {
+            "start_line": safe_start,
+            "end_line": safe_start - 1,
+            "returned_lines": 0,
+            "total_lines": 0,
+            "has_more": False,
+        }
+    except (PermissionError, OSError) as exc:
+        return f"(refused untrusted log file: {exc})", {
+            "start_line": safe_start,
+            "end_line": safe_start - 1,
+            "returned_lines": 0,
+            "total_lines": 0,
+            "has_more": False,
+        }
+
+    collected: list[str] = []
+    collected_chars = 0
+    truncated_chars = False
+    total_lines = 0
+    end_line = safe_start - 1
+    target_end = safe_start + safe_limit - 1
+    try:
+        with fh:
+            for lineno, line in enumerate(fh, start=1):
+                total_lines = lineno
+                if lineno < safe_start or lineno > target_end or truncated_chars:
+                    continue
+                remaining_chars = LOG_SLICE_MAX_CHARS - collected_chars
+                if len(line) > remaining_chars:
+                    if remaining_chars > 0:
+                        collected.append(line[:remaining_chars])
+                        collected_chars += remaining_chars
+                        end_line = lineno
+                    truncated_chars = True
+                else:
+                    collected.append(line)
+                    collected_chars += len(line)
+                    end_line = lineno
+    except OSError as exc:
+        return f"(failed to read log file: {exc})", {
+            "start_line": safe_start,
+            "end_line": end_line,
+            "returned_lines": len(collected),
+            "total_lines": total_lines,
+            "has_more": False,
+        }
+
+    meta: dict[str, Any] = {
+        "start_line": safe_start,
+        "end_line": end_line,
+        "returned_lines": len(collected),
+        "total_lines": total_lines,
+        "has_more": end_line < total_lines or truncated_chars,
+    }
+    if truncated_chars:
+        meta["truncated_chars"] = True
+    return "".join(collected), meta
+
+
 def _read_log_activity(task_id: str, stored_log_path: str | None) -> tuple[float | None, str | None]:
     """Return (seconds_since_last_log_write, last_non_empty_line_preview) from a trusted task log."""
     import os
@@ -310,7 +402,7 @@ def enqueue_task(
     extra_args: Annotated[list[str], Field(description="Optional extra CLI flags forwarded to agy (e.g. ['--add-dir', '/path'] or ['--json-schema', '...']).")] = [],
 ) -> dict[str, Any]:
     """Enqueue an AI coding task for the host-side `agy` CLI Worker (async SQLite queue; same project serializes, different projects run in parallel).
-    Rules (Gemini-first): handle reading, planning, and normal local file edits yourself first (0 agy tokens). For deterministic host commands (pytest/.venv/Python/builds/git commit/push/gh), call `run_host_command` instead (0 agy tokens, 1-5s). Call `enqueue_task` only for autonomous multi-turn refactors, cross-repo parallel coding, or independent cross-checking.
+    Rules (Gemini-first): handle reading, planning, and normal local file edits yourself first (0 agy tokens). For deterministic host commands (pytest/.venv/Python/builds/git commit/push/gh), call `run_host_command` instead (0 agy tokens, 1-5s). Call `enqueue_task` for autonomous multi-turn refactors, cross-repo parallel coding, or independent blind reviews on high-risk architecture changes / large PRs before merge (use `mode="plan", model="claude-opus-5-5-medium"`; if Claude quota is exhausted/low, fall back to `model="gemini-4-neon-xhigh"`).
     Pass skip_permissions=True (keep use_sandbox=True) whenever agy must run shell/test commands, and batch verification into a single foreground command (keep targeted compile/unit checks inside agy for self-fixing; offload long full integration suites and CI to `run_host_command`). Pre-fetch new network dependencies on the host via `run_host_command` before enqueueing so `--sandbox` does not stall, and instruct agy not to leave background commands running. Always reuse the previous conversation_id for follow-ups in the same repo to avoid the ~25k-token cold-start cost.
     """
     effective_model = model.strip() if model and model.strip() else (_select_default_gemini_model() or "")
@@ -370,7 +462,7 @@ async def run_host_command(
 ) -> dict[str, Any]:
     """Run a deterministic shell command directly on the host Worker WITHOUT invoking the agy LLM (0 agy tokens, 1-5s).
     Prefer this over `enqueue_task` for running tests (.venv/pytest/unittest), builds, linters, git commit/push, or gh CLI.
-    Inherits host PATH, ~/.gitconfig, SSH/Keychain, and shares per-project serialization and live logs with agy tasks. Only single-line commands verified by the read-only allowlist (including installed `wait_pr_ci.sh`) bypass the mutex; unverified commands or multi-line scripts serialize safely even if `read_only=True`. For PR CI waits, prefer `~/.agy-bus/scripts/wait_pr_ci.sh <PR>` with `timeout_seconds=600`. For multi-line Python/JSON snippets, prefer `python3 - <<'PY'` over nested `python3 -c "..."`. For long mutating/batch scripts, pass an explicit `timeout_seconds` (e.g. 600-900).
+    Inherits host PATH, ~/.gitconfig, SSH/Keychain, and shares per-project serialization and live logs with agy tasks. Only single-line commands verified by the read-only allowlist (including installed `wait_pr_ci.sh`) bypass the mutex; unverified commands or multi-line scripts serialize safely even if `read_only=True`. For PR CI or workflow waits, prefer `~/.agy-bus/scripts/wait_pr_ci.sh <PR> [--delay 5]` or `--run <ID>` / `--workflow <NAME>` with `read_only=True`, `timeout_seconds=600` (avoid `sleep N && ...`). Under `workspace` write isolation, write temp files to `$TMPDIR` or `.temp/` instead of `/tmp/...`. For multi-line Python/JSON snippets, prefer `python3 - <<'PY'` over nested `python3 -c "..."`. For long mutating/batch scripts, pass an explicit `timeout_seconds` (e.g. 600-900).
     """
     verified_read_only, readonly_reason = db.classify_readonly_shell_command(command)
     read_only_downgraded = bool(read_only and not verified_read_only)
@@ -426,9 +518,11 @@ async def get_task_status(
     include_log_tail: Annotated[bool, Field(description="Include the last tail_lines of the live or finished task log (keep False unless checking progress or debugging).")] = False,
     tail_lines: Annotated[int, Field(description="Number of log lines to return when include_log_tail=True (max 500).")] = 40,
     wait_seconds: Annotated[int, Field(description="Async non-blocking wait up to N seconds (0..30) for the task to reach a terminal state.")] = 0,
+    log_start_line: Annotated[int, Field(description="Optional 1-indexed starting line number to paginate a large task log directly without spawning shell sed commands (0 disables).")] = 0,
+    log_limit_lines: Annotated[int, Field(description="Max lines to return when log_start_line > 0 (1..500, default 200; also capped at 32k chars).")] = 200,
 ) -> dict[str, Any]:
     """Query task status, elapsed time, live activity, exit code, concise summary (<=4000 chars), git_diff_stat, token_usage, denied_actions, and conversation_id.
-    Poll with wait_seconds=20..30 for long tasks (async non-blocking, max 30s); keep include_log_tail=False unless inspecting full live progress or debugging failures.
+    Poll with wait_seconds=20..30 for long tasks (async non-blocking, max 30s); keep include_log_tail=False unless inspecting full live progress or debugging failures. Use log_start_line (1-indexed) and log_limit_lines to paginate large truncated logs directly.
     """
     call_start = time.monotonic()
     safe_wait = max(0, min(int(wait_seconds), 30))
@@ -526,15 +620,26 @@ async def get_task_status(
 
     if include_log_tail:
         response["log_tail"] = _read_log_tail(task["id"], task.get("log_path"), tail_lines)
+    has_log_slice = int(log_start_line) > 0
+    if has_log_slice:
+        slice_text, slice_meta = _read_log_range(
+            task["id"],
+            task.get("log_path"),
+            log_start_line,
+            log_limit_lines,
+        )
+        response["log_slice"] = slice_text
+        response["log_slice_meta"] = slice_meta
     wait_ms = int((time.monotonic() - call_start) * 1000)
     truncated_flag = 1 if "...[truncated;" in (task.get("summary") or "") else 0
     logger.info(
-        "tool=get_task_status task_id=%s kind=%s status=%s wait_ms=%d tail=%d truncated=%d",
+        "tool=get_task_status task_id=%s kind=%s status=%s wait_ms=%d tail=%d slice=%d truncated=%d",
         task_id,
         task.get("kind") or "agy",
         task["status"],
         wait_ms,
         1 if include_log_tail else 0,
+        1 if has_log_slice else 0,
         truncated_flag,
     )
     return response
